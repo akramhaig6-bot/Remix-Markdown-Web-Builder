@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, RefreshCw, Smartphone, Wallet, XCircle } from 'lucide-react';
 import { SMS_COUNTRIES, type SmsProviderId } from '../../engine/accountVaultLogic';
+import { apiFetch } from '../../lib/apiClient';
 import type {
   ApiKeyEntry,
   DeviceFingerprintRecord,
@@ -57,7 +58,7 @@ export const SmsRegistrationPanel: React.FC<SmsRegistrationPanelProps> = ({
 
   const loadSmsData = useCallback(async (selectedProvider: SmsProviderId) => {
     try {
-      const res = await fetch(`/api/sms/tasks?provider=${encodeURIComponent(selectedProvider)}`);
+      const res = await apiFetch(`/api/sms/tasks?provider=${encodeURIComponent(selectedProvider)}`);
       if (!res.ok) return;
       const data = await res.json();
       setConfig(data.config);
@@ -76,7 +77,7 @@ export const SmsRegistrationPanel: React.FC<SmsRegistrationPanelProps> = ({
     setError('');
     setNotice('');
     try {
-      const res = await fetch('/api/sms/config', {
+      const res = await apiFetch('/api/sms/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider, apiKey: apiKeyInput, clear }),
@@ -98,7 +99,7 @@ export const SmsRegistrationPanel: React.FC<SmsRegistrationPanelProps> = ({
     setError('');
     setBalanceText('');
     try {
-      const res = await fetch('/api/sms/balance', {
+      const res = await apiFetch('/api/sms/balance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider, apiKey: apiKeyInput || undefined }),
@@ -119,7 +120,7 @@ export const SmsRegistrationPanel: React.FC<SmsRegistrationPanelProps> = ({
     setError('');
     setNotice('');
     try {
-      const res = await fetch('/api/sms/register/start', {
+      const res = await apiFetch('/api/sms/register/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -149,7 +150,7 @@ export const SmsRegistrationPanel: React.FC<SmsRegistrationPanelProps> = ({
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`/api/sms/register/${taskId}/poll`, { method: 'POST' });
+      const res = await apiFetch(`/api/sms/register/${taskId}/poll`, { method: 'POST' });
       const data = await res.json();
       if (data.tasks) setTasks(data.tasks);
       if (!res.ok) throw new Error(data.error || 'لم يصل الرمز بعد.');
@@ -171,7 +172,7 @@ export const SmsRegistrationPanel: React.FC<SmsRegistrationPanelProps> = ({
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`/api/sms/register/${taskId}/cancel`, { method: 'POST' });
+      const res = await apiFetch(`/api/sms/register/${taskId}/cancel`, { method: 'POST' });
       const data = await res.json();
       if (data.tasks) setTasks(data.tasks);
       if (!res.ok) throw new Error(data.error || 'تعذر إلغاء الطلب.');

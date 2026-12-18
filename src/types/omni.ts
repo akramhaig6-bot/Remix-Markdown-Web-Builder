@@ -24,17 +24,31 @@ export type ExtractionMode =
 
 export type LastSeenWindow = 'online' | '24h' | '3d' | 'week' | 'recently' | 'all';
 
-export type ModuleId =
-  | 'command'
-  | 'vault'
+export type AkModuleId =
+  | 'accounts_hub'
+  | 'proxies_hub'
   | 'warmer'
+  | 'health_protection'
   | 'scraper'
   | 'audience'
   | 'adder'
+  | 'messaging'
+  | 'publishing'
+  | 'engagement'
+  | 'creation_tools'
+  | 'campaign_orchestrator'
+  | 'inbox'
+  | 'analytics'
+  | 'platform';
+
+export type LegacyModuleId =
+  | 'command'
+  | 'vault'
   | 'outreach'
   | 'growth'
-  | 'analytics'
   | 'infrastructure';
+
+export type ModuleId = AkModuleId | LegacyModuleId;
 
 export interface DeviceFingerprint {
   deviceModel: string;
@@ -44,6 +58,19 @@ export interface DeviceFingerprint {
   systemLangCode?: string;
   langPack?: string;
   timezone?: string;
+}
+
+export type AccountRole = 'worker' | 'reserve' | 'commenter' | 'sender' | 'host';
+
+export type AccountEligibilityBand = 'active' | 'warming' | 'cooling' | 'restricted' | 'disabled';
+
+export interface AccountPrivacySettings {
+  phoneNumber: 'everybody' | 'contacts' | 'nobody';
+  lastSeen: 'everybody' | 'contacts' | 'nobody';
+  profilePhoto: 'everybody' | 'contacts' | 'nobody';
+  chatInvite: 'everybody' | 'contacts' | 'nobody';
+  forwards: 'everybody' | 'contacts' | 'nobody';
+  phoneCall: 'everybody' | 'contacts' | 'nobody';
 }
 
 export interface TelegramAccount {
@@ -58,20 +85,47 @@ export interface TelegramAccount {
   fingerprint: DeviceFingerprint;
   has2FA: boolean;
   hasAvatar: boolean;
+  avatarHash?: string | null;
   hasBio: boolean;
   bio?: string;
   sessionAgeDays: number;
   warmingHours: number;
   trustScore: number;
+  healthScore?: number;
+  riskScore?: number;
   dailyAddsUsed: number;
   dailyAddsCap: number;
   dailyDmsUsed: number;
+  dailyDmsCap?: number;
+  dailyJoinsUsed?: number;
+  dailyJoinsCap?: number;
   floodWaitSeconds: number;
+  floodWaitEvents24h?: number;
+  floodWaitLastAt?: string | null;
   quarantineUntilIso: string | null;
   spamBotSummary: string;
   lastCheckedAt: string;
   hasConnectedSession?: boolean;
   folderId?: number;
+  poolId?: string | null;
+  tags?: string[];
+  role?: AccountRole;
+  isPremium?: boolean;
+  currentModule?: string | null;
+  joinedPanelAt?: string;
+  lastProfileEditAt?: string | null;
+  birthdate?: string | null;
+  personalChannel?: string | null;
+  hourlyBudgetStage?: 1 | 2 | 3 | 4;
+  residentialProxyMode?: boolean;
+  hasRecoveryEmail?: boolean;
+  recoveryEmailHint?: string | null;
+  hasStored2faPassword?: boolean;
+  unknownSessionsCount?: number;
+  lastAuditAt?: string | null;
+  privacySettings?: AccountPrivacySettings;
+  isArchived?: boolean;
+  isDisabled?: boolean;
   phoneCountryCode?: string;
   unfreezeDate?: string | null;
   silentCheckStatus?: string;
@@ -80,6 +134,136 @@ export interface TelegramAccount {
   totalInvitesCount?: number;
   totalDmsCount?: number;
   totalJoinsCount?: number;
+  totalCommentsCount?: number;
+  stopsCount?: number;
+}
+
+export interface AccountPool {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  campaignTag: string;
+  color: string;
+  accountCount?: number;
+  createdAt: string;
+}
+
+export type RoleEligibilityMatrix = Record<AccountRole, string[]>;
+
+export interface AccountSavedView {
+  id: string;
+  workspaceId: string;
+  name: string;
+  filtersJson: string;
+  visibleColumnsJson: string;
+  sortBy: string;
+  sortDir: 'asc' | 'desc';
+  createdAt: string;
+}
+
+export interface AccountSecurityAlert {
+  id: string;
+  workspaceId: string;
+  accountId: string;
+  accountPhone: string;
+  alertType: 'unknown_session' | 'session_dropped' | 'temp_spam_lock' | 'flood_paused' | 'proxy_dead';
+  severity: 'info' | 'warning' | 'critical';
+  title: string;
+  details: string;
+  sessionHash?: string | null;
+  status: 'open' | 'confirmed' | 'terminated' | 'dismissed';
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface AccountProfileTemplate {
+  id: string;
+  workspaceId: string;
+  name: string;
+  kind: 'name_list' | 'bio_template' | 'full_persona';
+  firstNames: string[];
+  lastNames: string[];
+  bioTemplates: string[];
+  gender: 'any' | 'male' | 'female';
+  createdAt: string;
+}
+
+export interface AccountsModuleSettings {
+  defaultApiKeyId: string | null;
+  defaultFingerprintId: number | null;
+  defaultDailyDmsCap: number;
+  defaultDailyJoinsCap: number;
+  defaultDailyInvitesCap: number;
+  floodWaitExitThresholdHours: number;
+  floodWaitPauseCount24h: number;
+  autoCheckIntervalMinutes: number;
+  autoAuditUnknownSessionsHours: number;
+  riskWarnThreshold: number;
+  riskRewarmThreshold: number;
+  riskDisableThreshold: number;
+  autoDisableOnBan: boolean;
+  autoQuarantineOnPeerFlood: boolean;
+  autoReplaceDeadProxy: boolean;
+  residentialProxyByDefault: boolean;
+  notifyTelegram: boolean;
+  notifyEmail: boolean;
+  notifyWebhook: boolean;
+  retentionDays: number;
+}
+
+export interface AccountTelegramSessionItem {
+  hash: string;
+  deviceModel: string;
+  platform: string;
+  systemVersion: string;
+  appName: string;
+  appVersion: string;
+  country: string;
+  region: string;
+  ip: string;
+  dateCreated: string;
+  dateActive: string;
+  isCurrent: boolean;
+  isOfficialApp: boolean;
+  isUnknownSuspicious?: boolean;
+}
+
+export interface AccountChannelItem {
+  id: string;
+  title: string;
+  username?: string;
+  isChannel: boolean;
+  isGroup: boolean;
+  unreadCount: number;
+  participantsCount?: number;
+  isCreator?: boolean;
+  isAdmin?: boolean;
+}
+
+export interface AccountDialogItem {
+  id: string;
+  title: string;
+  username?: string;
+  kind: 'user' | 'group' | 'channel' | 'bot';
+  unreadCount: number;
+  lastMessage: string;
+  lastDate: string;
+}
+
+export interface AccountCheckReportEntry {
+  accountId: string;
+  phone: string;
+  displayName: string;
+  resultStatus: 'نشط' | 'عامل' | 'في الحجر' | 'مقيد' | 'غير صالح' | 'مجمد' | 'يحتاج إعادة توثيق' | 'محظور';
+  authorized: boolean;
+  isPremium?: boolean;
+  has2FA?: boolean;
+  chatsCount?: number;
+  channelsCount?: number;
+  spamSummary: string;
+  checkedAt: string;
+  error?: string;
 }
 
 export interface ApiKeyEntry {
@@ -438,3 +622,224 @@ export interface ScrapeExtractOptions {
   enrichBios?: boolean;
   minMessageLength?: number;
 }
+
+export type SensitivePermission =
+  | 'view_phones'
+  | 'export_sessions'
+  | 'view_2fa_secrets'
+  | 'delete_accounts'
+  | 'transfer_ownership'
+  | 'bulk_export'
+  | 'manage_api_keys';
+
+export type PlatformSystemRoleSlug = 'owner' | 'admin' | 'supervisor' | 'operator' | 'viewer';
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  timezone: string;
+  currency: string;
+  status: 'active' | 'archived';
+  isDefault: boolean;
+  accountCount?: number;
+  memberCount?: number;
+  createdAt: string;
+}
+
+export interface PlatformRole {
+  id: string;
+  workspaceId: string;
+  slug: string;
+  nameAr: string;
+  isSystem: boolean;
+  modulePermissions: Record<string, ('read' | 'write')[]>;
+  sensitivePermissions: SensitivePermission[];
+  createdAt: string;
+}
+
+export interface PlatformUser {
+  id: string;
+  email: string;
+  displayName: string;
+  roleTitle?: string;
+  isPlatformOwner: boolean;
+  isActive: boolean;
+  totpEnabled: boolean;
+  lastLoginAt?: string | null;
+  failedLoginAttempts: number;
+  lockedUntilIso?: string | null;
+  createdAt: string;
+}
+
+export interface WorkspaceMemberSummary {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  email: string;
+  displayName: string;
+  isPlatformOwner: boolean;
+  totpEnabled: boolean;
+  roleId: string;
+  roleSlug: string;
+  roleNameAr: string;
+  scopedAccountIds: string[];
+  scopedFolderIds: number[];
+  expiresAt: string | null;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface PlatformInvitation {
+  id: string;
+  workspaceId: string;
+  email: string;
+  roleId: string;
+  roleNameAr?: string;
+  scopedAccountIds: string[];
+  scopedFolderIds: number[];
+  expiresAt: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  invitedByName: string;
+  createdAt: string;
+}
+
+export interface PlatformSessionSummary {
+  id: string;
+  userId: string;
+  userEmail?: string;
+  userDisplayName?: string;
+  activeWorkspaceId: string;
+  ipAddress: string;
+  userAgent: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  lastSeenAt: string;
+  isCurrent?: boolean;
+  createdAt: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  workspaceId: string;
+  actionType: SensitivePermission;
+  targetResourceId: string;
+  targetSummary: string;
+  requestedByUserId: string;
+  requestedByName: string;
+  status: 'pending' | 'approved' | 'rejected' | 'executed';
+  reviewedByUserId?: string | null;
+  reviewedByName?: string | null;
+  reason: string;
+  reviewNote?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RbacAuditEvent {
+  id: string;
+  workspaceId: string;
+  actorUserId: string;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  decision: 'allow' | 'deny' | 'info';
+  detailsJson: string;
+  prevHash: string;
+  entryHash: string;
+  createdAt: string;
+}
+
+export interface OperatorContextSummary {
+  authRequired: boolean;
+  authenticated: boolean;
+  authMode: 'local_owner' | 'session_token';
+  user: PlatformUser;
+  activeWorkspaceId: string;
+  activeRoleSlug: string;
+  activeRoleNameAr: string;
+  effectiveModulePermissions: Record<string, ('read' | 'write')[]>;
+  effectiveSensitivePermissions: SensitivePermission[];
+  scopedAccountIds: string[];
+  scopedFolderIds: number[];
+  membershipExpiresAt: string | null;
+}
+
+export interface AccountProfileHistoryItem {
+  id: string;
+  accountId: string;
+  firstName: string;
+  lastName: string;
+  username: string;
+  bio: string;
+  birthdate?: string | null;
+  personalChannel?: string | null;
+  createdAt: string;
+}
+
+export interface AccountPhotoEntry {
+  id: string;
+  accessHash: string;
+  fileReferenceBase64: string;
+  dcId: number;
+  date: number;
+  isCurrent: boolean;
+}
+
+export interface SpamBotClassification {
+  category: 'free' | 'temporary' | 'geo' | 'peer_flood' | 'permanent';
+  labelAr: string;
+  canAppeal: boolean;
+  recommendedActionAr: string;
+  unfreezeDate?: string | null;
+}
+
+export interface AccountsAnalyticsSummary {
+  total: number;
+  activeCount: number;
+  activeRatePct: number;
+  lossCount: number;
+  lossRatePct: number;
+  avgHealthScore: number;
+  avgRiskScore: number;
+  warmingCount: number;
+  quarantinedCount: number;
+  byState: Array<{ state: string; count: number; pct: number }>;
+  byRole: Array<{ role: string; count: number; pct: number }>;
+  byProxyStatus: { online: number; dead: number; unassigned: number; residential: number };
+  weeklyRetentionPct: number;
+  weeklyEventsCount: number;
+}
+
+export interface AccountDraftItem {
+  accountId: string;
+  phone: string;
+  firstName: string;
+  lastName: string;
+  username: string;
+  bio: string;
+  birthdate: string;
+  personalChannel: string;
+  avatarBase64?: string;
+  warning?: string;
+  error?: string;
+}
+
+export type AccountSectionSensitiveKey =
+  | 'view_2fa_secrets'
+  | 'export_sessions'
+  | 'bulk_export'
+  | 'delete_accounts';
+
+export interface AccountPermissionMatrixRow {
+  roleId: string;
+  roleSlug: string;
+  roleNameAr: string;
+  isSystem: boolean;
+  permissions: Record<AccountSectionSensitiveKey, boolean>;
+}
+
+

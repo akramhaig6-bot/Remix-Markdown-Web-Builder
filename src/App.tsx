@@ -9,11 +9,26 @@ import { AudienceLabView } from './components/modules/AudienceLabView';
 import { CommandCenterView } from './components/modules/CommandCenterView';
 import { GrowthBoostView } from './components/modules/GrowthBoostView';
 import { InfrastructureView } from './components/modules/InfrastructureView';
+import { OperatorAuthModal } from './components/modules/OperatorAuthModal';
 import { OutreachInboxView } from './components/modules/OutreachInboxView';
+import { PlatformView } from './components/modules/PlatformView';
 import { WarmerAndScraperView } from './components/modules/WarmerAndScraperView';
-import { MODULES } from './data/navigation';
+import { MODULES, resolveModuleSelection } from './data/navigation';
+import {
+  apiFetch,
+  getActiveWorkspaceId,
+  installApiFetchInterceptor,
+  setActiveWorkspaceId,
+  setOnAuthRequiredListener,
+} from './lib/apiClient';
 import type {
   AccountFolder,
+  AccountPool,
+  AccountProfileTemplate,
+  AccountSavedView,
+  AccountSecurityAlert,
+  AccountsModuleSettings,
+  AkModuleId,
   ApiKeyEntry,
   AudienceLead,
   AutoResponderRule,
@@ -27,16 +42,24 @@ import type {
   InboxThread,
   LiveTask,
   ModuleId,
+  OperatorContextSummary,
   ProxyNode,
   RealTelemetry,
+  RoleEligibilityMatrix,
   ScheduledPostEntry,
   SystemEventLog,
   TelegramAccount,
   WarmingPlanProgress,
   WorkSchedule,
+  WorkspaceSummary,
 } from './types/omni';
 
+installApiFetchInterceptor();
+
 interface ServerAppState {
+  currentWorkspaceId?: string;
+  workspaces?: WorkspaceSummary[];
+  operatorContext?: OperatorContextSummary;
   executionMode: ExecutionMode;
   killSwitchTriggered: boolean;
   schedule: WorkSchedule;
@@ -45,6 +68,12 @@ interface ServerAppState {
   autoWarmerConfig: AutoWarmerConfig;
   accounts: TelegramAccount[];
   accountFolders?: AccountFolder[];
+  accountPools?: AccountPool[];
+  accountRoleMatrix?: RoleEligibilityMatrix;
+  accountSavedViews?: AccountSavedView[];
+  accountSecurityAlerts?: AccountSecurityAlert[];
+  accountProfileTemplates?: AccountProfileTemplate[];
+  accountsModuleSettings?: AccountsModuleSettings;
   fingerprints?: DeviceFingerprintRecord[];
   warmingPlans?: WarmingPlanProgress[];
   apiKeys: ApiKeyEntry[];
@@ -89,9 +118,10 @@ const EMPTY_WARMER: AutoWarmerConfig = {
 };
 
 export default function App() {
-  const [activeModule, setActiveModule] = useState<ModuleId>('command');
+  const [activeModule, setActiveModule] = useState<AkModuleId>('campaign_orchestrator');
   const [activeSubModule, setActiveSubModule] = useState<string>('overview');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -99,6 +129,8 @@ export default function App() {
   const [stagedLeadIds, setStagedLeadIds] = useState<string[] | null>(null);
 
   const [state, setState] = useState<ServerAppState>({
+    currentWorkspaceId: getActiveWorkspaceId(),
+    workspaces: [],
     executionMode: 'balanced',
     killSwitchTriggered: false,
     schedule: EMPTY_SCHEDULE,
@@ -122,15 +154,32 @@ export default function App() {
   });
 
   const refreshState = useCallback(async () => {
-    const res = await fetch('/api/state');
+    const res = await apiFetch('/api/state');
+    if (res.status === 401) {
+      const meRes = await apiFetch('/api/platform/auth/me');
+      if (meRes.ok) {
+        const meData = await meRes.json();
+        setState((prev) => ({
+          ...prev,
+          workspaces: meData.workspaces ?? prev.workspaces,
+          operatorContext: meData.operatorContext ?? prev.operatorContext,
+        }));
+      }
+      setAuthModalOpen(true);
+      return;
+    }
     if (!res.ok) throw new Error('تعذر تحميل البيانات من الخادم.');
     const data = (await res.json()) as ServerAppState;
+    if (data.currentWorkspaceId) {
+      setActiveWorkspaceId(data.currentWorkspaceId);
+    }
+    setLoadError('');
     setState(data);
   }, []);
 
   const refreshTelemetry = useCallback(async () => {
     try {
-      const res = await fetch('/api/telemetry');
+      const res = await apiFetch('/api/telemetry');
       if (res.ok) {
         const data = (await res.json()) as RealTelemetry;
         setTelemetry(data);
@@ -138,6 +187,11 @@ export default function App() {
     } catch {
       // ignore transient network glitches during polling
     }
+  }, []);
+
+  useEffect(() => {
+    setOnAuthRequiredListener(() => setAuthModalOpen(true));
+    return () => setOnAuthRequiredListener(null);
   }, []);
 
   useEffect(() => {
@@ -158,7 +212,6 @@ export default function App() {
       void refreshTelemetry();
     }, 15000);
 
-    // Real-time Server-Sent Events subscription
     let es: EventSource | null = null;
     let sseTimer: ReturnType<typeof setTimeout> | null = null;
     if (typeof EventSource !== 'undefined') {
@@ -200,12 +253,30 @@ export default function App() {
   }, [runningTasksCount, refreshState]);
 
   const handleSelectNavigation = (modId: ModuleId, subId: string) => {
-    setActiveModule(modId);
-    setActiveSubModule(subId);
+    const resolved = resolveModuleSelection(modId, subId);
+    setActiveModule(resolved.moduleId);
+    setActiveSubModule(resolved.subModuleId);
+  };
+
+  const handleSubModuleChangeWithinView = (legacyOrigin: ModuleId, nextSubId: string) => {
+    if (activeModule === 'creation_tools' && (nextSubId === 'group-cloner' || nextSubId === 'converter')) {
+      setActiveSubModule(nextSubId);
+      return;
+    }
+    if (activeModule === 'adder' && (nextSubId === 'campaign-builder' || nextSubId === 'rotation' || nextSubId === 'group-cloner' || nextSubId === 'auto-join-leave')) {
+      setActiveSubModule(nextSubId);
+      return;
+    }
+    handleSelectNavigation(legacyOrigin, nextSubId);
+  };
+
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    setActiveWorkspaceId(workspaceId);
+    await refreshState();
   };
 
   const handleChangeMode = async (mode: ExecutionMode) => {
-    const res = await fetch('/api/settings/mode', {
+    const res = await apiFetch('/api/settings/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode }),
@@ -217,7 +288,7 @@ export default function App() {
   };
 
   const handleTriggerKillSwitch = async () => {
-    const res = await fetch('/api/tasks/kill-switch', { method: 'POST' });
+    const res = await apiFetch('/api/tasks/kill-switch', { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -225,7 +296,7 @@ export default function App() {
   };
 
   const handleResumeAll = async () => {
-    const res = await fetch('/api/tasks/resume', { method: 'POST' });
+    const res = await apiFetch('/api/tasks/resume', { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -233,7 +304,7 @@ export default function App() {
   };
 
   const handleToggleTask = async (taskId: string) => {
-    const res = await fetch(`/api/tasks/${taskId}/toggle`, { method: 'POST' });
+    const res = await apiFetch(`/api/tasks/${taskId}/toggle`, { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -241,7 +312,7 @@ export default function App() {
   };
 
   const handleDeleteTask = async (taskId: string) => {
-    const res = await fetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -249,7 +320,7 @@ export default function App() {
   };
 
   const handleClearLogs = async () => {
-    const res = await fetch('/api/logs', { method: 'DELETE' });
+    const res = await apiFetch('/api/logs', { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -257,7 +328,7 @@ export default function App() {
   };
 
   const handleReleaseQuarantine = async (accountId: string) => {
-    const res = await fetch(`/api/accounts/${accountId}/release-quarantine`, { method: 'POST' });
+    const res = await apiFetch(`/api/accounts/${accountId}/release-quarantine`, { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -270,7 +341,7 @@ export default function App() {
     appTitle: string,
     boundProxyId: string | null
   ) => {
-    const res = await fetch('/api/api-keys', {
+    const res = await apiFetch('/api/api-keys', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ apiId, apiHash, appTitle, boundProxyId }),
@@ -281,7 +352,7 @@ export default function App() {
   };
 
   const handleDeleteApiKey = async (id: string) => {
-    const res = await fetch(`/api/api-keys/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/api-keys/${id}`, { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -289,7 +360,7 @@ export default function App() {
   };
 
   const handleAddBotToken = async (token: string) => {
-    const res = await fetch('/api/bots', {
+    const res = await apiFetch('/api/bots', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
@@ -300,7 +371,7 @@ export default function App() {
   };
 
   const handleDeleteBotToken = async (id: string) => {
-    const res = await fetch(`/api/bots/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/bots/${id}`, { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -308,7 +379,7 @@ export default function App() {
   };
 
   const handleDeleteAccount = async (id: string) => {
-    const res = await fetch(`/api/accounts/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/accounts/${id}`, { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) setState(data.state);
@@ -316,11 +387,120 @@ export default function App() {
   };
 
   const handleCheckSpamBot = async (accountId: string) => {
-    const res = await fetch(`/api/accounts/${accountId}/spambot`, { method: 'POST' });
+    const res = await apiFetch(`/api/accounts/${accountId}/spambot`, { method: 'POST' });
     const data = await res.json();
     if (data.state) setState(data.state);
     if (!res.ok) throw new Error(data.error || 'تعذر فحص @SpamBot.');
   };
+
+  const renderCommandCenter = (subId: string) => (
+    <CommandCenterView
+      subModule={subId}
+      onChangeSubModule={(sub) => handleSubModuleChangeWithinView('command', sub)}
+      accounts={state.accounts}
+      botTokens={state.botTokens}
+      proxies={state.proxies}
+      tasks={state.tasks}
+      logs={state.logs}
+      dailyStats={state.dailyStats}
+      dmFallbackCount={dmFallbackCount}
+      telemetry={telemetry}
+      onRefreshTelemetry={refreshTelemetry}
+      onToggleTask={handleToggleTask}
+      onDeleteTask={handleDeleteTask}
+      onClearLogs={handleClearLogs}
+      onRecoverAccount={handleReleaseQuarantine}
+      onGoToVault={() => handleSelectNavigation('accounts_hub', 'sessions')}
+    />
+  );
+
+  const renderAccountVault = (subId: string) => (
+    <AccountVaultView
+      subModule={subId}
+      onChangeSubModule={(sub) => handleSubModuleChangeWithinView('accounts_hub', sub)}
+      accounts={state.accounts}
+      accountFolders={state.accountFolders ?? []}
+      accountPools={state.accountPools ?? []}
+      accountRoleMatrix={state.accountRoleMatrix}
+      accountSavedViews={state.accountSavedViews ?? []}
+      accountSecurityAlerts={state.accountSecurityAlerts ?? []}
+      accountProfileTemplates={state.accountProfileTemplates ?? []}
+      accountsModuleSettings={state.accountsModuleSettings}
+      warmingPlans={state.warmingPlans ?? []}
+      logs={state.logs}
+      fingerprints={state.fingerprints ?? []}
+      apiKeys={state.apiKeys}
+      botTokens={state.botTokens}
+      proxies={state.proxies}
+      onRefreshState={refreshState}
+      onAddApiKey={handleAddApiKey}
+      onDeleteApiKey={handleDeleteApiKey}
+      onAddBotToken={handleAddBotToken}
+      onDeleteBotToken={handleDeleteBotToken}
+      onDeleteAccount={handleDeleteAccount}
+      onCheckSpamBot={handleCheckSpamBot}
+      onReleaseQuarantine={handleReleaseQuarantine}
+    />
+  );
+
+  const renderInfrastructure = (subId: string) => (
+    <InfrastructureView
+      subModule={subId}
+      onChangeSubModule={(sub) => handleSubModuleChangeWithinView('infrastructure', sub)}
+      proxies={state.proxies}
+      blacklist={state.blacklist}
+      schedule={state.schedule}
+      onRefreshState={refreshState}
+    />
+  );
+
+  const renderAdderEngine = (subId: string) => (
+    <AdderEngineView
+      subModule={subId}
+      onChangeSubModule={(sub) => handleSubModuleChangeWithinView('adder', sub)}
+      accounts={state.accounts}
+      botTokens={state.botTokens}
+      leads={state.leads}
+      tasks={state.tasks}
+      stagedLeadIds={stagedLeadIds}
+      onClearStagedLeads={() => setStagedLeadIds(null)}
+      onToggleTask={handleToggleTask}
+      onDeleteTask={handleDeleteTask}
+      onRefreshState={refreshState}
+      onGoToVault={() => handleSelectNavigation('accounts_hub', 'sessions')}
+    />
+  );
+
+  const renderOutreach = (subId: string) => (
+    <OutreachInboxView
+      subModule={subId}
+      onChangeSubModule={(sub) => handleSubModuleChangeWithinView('outreach', sub)}
+      accounts={state.accounts}
+      botTokens={state.botTokens}
+      leads={state.leads}
+      threads={state.threads}
+      followUpRule={state.followUpRule}
+      autoResponderRule={state.autoResponderRule}
+      stagedLeadIds={stagedLeadIds}
+      onClearStagedLeads={() => setStagedLeadIds(null)}
+      onRefreshState={refreshState}
+    />
+  );
+
+  const renderGrowth = (subId: string) => (
+    <GrowthBoostView
+      subModule={subId}
+      onChangeSubModule={(sub) => handleSubModuleChangeWithinView('growth', sub)}
+      accounts={state.accounts}
+      botTokens={state.botTokens}
+      tasks={state.tasks}
+      scheduledPosts={state.scheduledPosts}
+      onRefreshState={refreshState}
+      onGoToVault={() => handleSelectNavigation('accounts_hub', 'converter')}
+    />
+  );
+
+  const isAuthLocked = Boolean(state.operatorContext?.authRequired && !state.operatorContext?.authenticated);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex overflow-x-hidden">
@@ -349,6 +529,11 @@ export default function App() {
           onTriggerKillSwitch={handleTriggerKillSwitch}
           onResumeAll={handleResumeAll}
           onOpenMobileMenu={() => setMobileDrawerOpen(true)}
+          workspaces={state.workspaces ?? []}
+          currentWorkspaceId={state.currentWorkspaceId || getActiveWorkspaceId()}
+          onSwitchWorkspace={handleSwitchWorkspace}
+          operatorContext={state.operatorContext}
+          onOpenAuthModal={() => setAuthModalOpen(true)}
         />
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 lg:pb-10 max-w-7xl w-full mx-auto">
@@ -356,51 +541,24 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-600">
               جاري تحميل قاعدة البيانات...
             </div>
+          ) : isAuthLocked ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
+              <p className="text-sm font-semibold text-slate-900">بوابة الدخول الإلزامية مفعّلة على هذه المنصة</p>
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="min-h-[44px] px-4 rounded-lg bg-slate-900 text-white text-sm font-semibold"
+              >
+                فتح نافذة تسجيل الدخول
+              </button>
+            </div>
           ) : loadError ? (
             <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-sm text-rose-800">{loadError}</div>
           ) : (
             <>
-              {activeModule === 'command' && (
-                <CommandCenterView
-                  subModule={currentSub.id}
-                  onChangeSubModule={setActiveSubModule}
-                  accounts={state.accounts}
-                  botTokens={state.botTokens}
-                  proxies={state.proxies}
-                  tasks={state.tasks}
-                  logs={state.logs}
-                  dailyStats={state.dailyStats}
-                  dmFallbackCount={dmFallbackCount}
-                  telemetry={telemetry}
-                  onRefreshTelemetry={refreshTelemetry}
-                  onToggleTask={handleToggleTask}
-                  onDeleteTask={handleDeleteTask}
-                  onClearLogs={handleClearLogs}
-                  onRecoverAccount={handleReleaseQuarantine}
-                  onGoToVault={() => handleSelectNavigation('vault', 'sessions')}
-                />
-              )}
+              {activeModule === 'accounts_hub' && renderAccountVault(currentSub.id)}
 
-              {activeModule === 'vault' && (
-                <AccountVaultView
-                  subModule={currentSub.id}
-                  onChangeSubModule={setActiveSubModule}
-                  accounts={state.accounts}
-                  accountFolders={state.accountFolders ?? []}
-                  fingerprints={state.fingerprints ?? []}
-                  apiKeys={state.apiKeys}
-                  botTokens={state.botTokens}
-                  proxies={state.proxies}
-                  onRefreshState={refreshState}
-                  onAddApiKey={handleAddApiKey}
-                  onDeleteApiKey={handleDeleteApiKey}
-                  onAddBotToken={handleAddBotToken}
-                  onDeleteBotToken={handleDeleteBotToken}
-                  onDeleteAccount={handleDeleteAccount}
-                  onCheckSpamBot={handleCheckSpamBot}
-                  onReleaseQuarantine={handleReleaseQuarantine}
-                />
-              )}
+              {activeModule === 'proxies_hub' && renderInfrastructure('proxies')}
 
               {(activeModule === 'warmer' || activeModule === 'scraper') && (
                 <WarmerAndScraperView
@@ -413,9 +571,16 @@ export default function App() {
                   autoWarmerConfig={state.autoWarmerConfig}
                   warmingPlans={state.warmingPlans ?? []}
                   onRefreshState={refreshState}
-                  onGoToVault={() => handleSelectNavigation('vault', 'sessions')}
+                  onGoToVault={() => handleSelectNavigation('accounts_hub', 'sessions')}
                 />
               )}
+
+              {activeModule === 'health_protection' &&
+                (currentSub.id === 'spambot'
+                  ? renderAccountVault('spambot')
+                  : currentSub.id === 'blacklist'
+                  ? renderInfrastructure('blacklist')
+                  : renderCommandCenter('health-map'))}
 
               {activeModule === 'audience' && (
                 <AudienceLabView
@@ -428,7 +593,7 @@ export default function App() {
                   onLaunchCampaign={(ids, target) => {
                     setStagedLeadIds(ids);
                     if (target === 'outreach') {
-                      handleSelectNavigation('outreach', 'dm-campaigns');
+                      handleSelectNavigation('messaging', 'dm-campaigns');
                     } else {
                       handleSelectNavigation('adder', 'campaign-builder');
                     }
@@ -436,51 +601,28 @@ export default function App() {
                 />
               )}
 
-              {activeModule === 'adder' && (
-                <AdderEngineView
-                  subModule={currentSub.id}
-                  onChangeSubModule={setActiveSubModule}
-                  accounts={state.accounts}
-                  botTokens={state.botTokens}
-                  leads={state.leads}
-                  tasks={state.tasks}
-                  stagedLeadIds={stagedLeadIds}
-                  onClearStagedLeads={() => setStagedLeadIds(null)}
-                  onToggleTask={handleToggleTask}
-                  onDeleteTask={handleDeleteTask}
-                  onRefreshState={refreshState}
-                  onGoToVault={() => handleSelectNavigation('vault', 'sessions')}
-                />
-              )}
+              {activeModule === 'adder' &&
+                (currentSub.id === 'auto-join-leave'
+                  ? renderGrowth('auto-join-leave')
+                  : renderAdderEngine(currentSub.id))}
 
-              {activeModule === 'outreach' && (
-                <OutreachInboxView
-                  subModule={currentSub.id}
-                  onChangeSubModule={setActiveSubModule}
-                  accounts={state.accounts}
-                  botTokens={state.botTokens}
-                  leads={state.leads}
-                  threads={state.threads}
-                  followUpRule={state.followUpRule}
-                  autoResponderRule={state.autoResponderRule}
-                  stagedLeadIds={stagedLeadIds}
-                  onClearStagedLeads={() => setStagedLeadIds(null)}
-                  onRefreshState={refreshState}
-                />
-              )}
+              {activeModule === 'messaging' && renderOutreach(currentSub.id)}
 
-              {activeModule === 'growth' && (
-                <GrowthBoostView
-                  subModule={currentSub.id}
-                  onChangeSubModule={setActiveSubModule}
-                  accounts={state.accounts}
-                  botTokens={state.botTokens}
-                  tasks={state.tasks}
-                  scheduledPosts={state.scheduledPosts}
-                  onRefreshState={refreshState}
-                  onGoToVault={() => handleSelectNavigation('vault', 'converter')}
-                />
-              )}
+              {activeModule === 'publishing' &&
+                (currentSub.id === 'scheduler'
+                  ? renderInfrastructure('scheduler')
+                  : renderGrowth('views-reactions'))}
+
+              {activeModule === 'engagement' && renderGrowth('poll-voter')}
+
+              {activeModule === 'creation_tools' &&
+                (currentSub.id === 'converter'
+                  ? renderAccountVault('converter')
+                  : renderAdderEngine('group-cloner'))}
+
+              {activeModule === 'campaign_orchestrator' && renderCommandCenter(currentSub.id)}
+
+              {activeModule === 'inbox' && renderOutreach('unified-inbox')}
 
               {activeModule === 'analytics' && (
                 <AnalyticsView
@@ -494,16 +636,21 @@ export default function App() {
                 />
               )}
 
-              {activeModule === 'infrastructure' && (
-                <InfrastructureView
-                  subModule={currentSub.id}
-                  onChangeSubModule={setActiveSubModule}
-                  proxies={state.proxies}
-                  blacklist={state.blacklist}
-                  schedule={state.schedule}
-                  onRefreshState={refreshState}
-                />
-              )}
+              {activeModule === 'platform' &&
+                (currentSub.id === 'backup' || currentSub.id === 'system-settings' ? (
+                  renderInfrastructure(currentSub.id)
+                ) : (
+                  <PlatformView
+                    subModule={currentSub.id}
+                    onChangeSubModule={setActiveSubModule}
+                    currentWorkspaceId={state.currentWorkspaceId || getActiveWorkspaceId()}
+                    onSwitchWorkspace={handleSwitchWorkspace}
+                    operatorContext={state.operatorContext}
+                    accounts={state.accounts}
+                    accountFolders={state.accountFolders ?? []}
+                    onRefreshState={refreshState}
+                  />
+                ))}
             </>
           )}
         </main>
@@ -513,6 +660,13 @@ export default function App() {
         activeModule={activeModule}
         onSelectModule={handleSelectNavigation}
         onOpenMore={() => setMobileDrawerOpen(true)}
+      />
+
+      <OperatorAuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        operatorContext={state.operatorContext}
+        onAuthChanged={refreshState}
       />
     </div>
   );

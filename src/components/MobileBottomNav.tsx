@@ -1,10 +1,10 @@
 import React from 'react';
 import { Activity, Globe2, LayoutGrid, ShieldCheck, UserPlus } from 'lucide-react';
-import type { ModuleId } from '../types/omni';
+import type { AkModuleId } from '../types/omni';
 
 interface MobileBottomNavProps {
-  activeModule: ModuleId;
-  onSelectModule: (moduleId: ModuleId, defaultSubId: string) => void;
+  activeModule: AkModuleId;
+  onSelectModule: (moduleId: AkModuleId, defaultSubId: string) => void;
   onOpenMore: () => void;
 }
 
@@ -14,15 +14,15 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   onOpenMore,
 }) => {
   const items: Array<{
-    id: ModuleId | 'more';
+    id: AkModuleId | 'more';
     subId: string;
     label: string;
     icon: React.ReactNode;
   }> = [
-    { id: 'command', subId: 'overview', label: 'القيادة', icon: <Activity className="w-5 h-5" /> },
-    { id: 'vault', subId: 'sessions', label: 'الحسابات', icon: <ShieldCheck className="w-5 h-5" /> },
-    { id: 'scraper', subId: 'members-chat', label: 'السحب', icon: <Globe2 className="w-5 h-5" /> },
-    { id: 'adder', subId: 'campaign-builder', label: 'الإضافة', icon: <UserPlus className="w-5 h-5" /> },
+    { id: 'campaign_orchestrator', subId: 'overview', label: 'المنسّق', icon: <Activity className="w-5 h-5" /> },
+    { id: 'accounts_hub', subId: 'sessions', label: 'الحسابات', icon: <ShieldCheck className="w-5 h-5" /> },
+    { id: 'scraper', subId: 'members-chat', label: 'الجمع', icon: <Globe2 className="w-5 h-5" /> },
+    { id: 'adder', subId: 'campaign-builder', label: 'النمو', icon: <UserPlus className="w-5 h-5" /> },
     { id: 'more', subId: '', label: 'الوحدات', icon: <LayoutGrid className="w-5 h-5" /> },
   ];
 

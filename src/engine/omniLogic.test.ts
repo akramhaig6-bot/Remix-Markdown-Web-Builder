@@ -26,10 +26,17 @@ import {
   shouldSendMultiStepFollowUp,
 } from './omniLogic';
 import {
+  applyAutomationDisclosure,
+  classifyArchiveFileEntries,
+  classifySpamBotRestriction,
+  computeAccountsAnalyticsSummary,
   extractPhoneCountryCode,
   filterVaultAccounts,
+  generateUniqueUsername,
   parseContactsImportText,
+  pickBestGeoMatchedProxy,
   sanitizeFingerprintPayload,
+  validateProfileSafety,
 } from './accountVaultLogic';
 import type { AudienceFilterCriteria, AudienceLead, BlacklistRule, ProxyNode, TelegramAccount } from '../types/omni';
 
@@ -757,3 +764,349 @@ test('parseBatchChatTargets & filterScrapedLeads & computeTrustBreakdown normali
   assert.equal(tb.bioPts, 0);
   assert.equal(tb.warmPts, 10);
 });
+
+import {
+  canAccessAccountScope,
+  canApproveRequest,
+  computeEffectivePermissions,
+  hasModuleAccess,
+  hasSensitivePermission,
+  isMembershipActive,
+  maskSensitivePhone,
+  normalizeWorkspaceSlug,
+  SYSTEM_ROLE_DEFINITIONS,
+  validatePasswordStrength,
+} from './platformRbacLogic';
+import {
+  computeAuditChainHash,
+  generateTotpCode,
+  generateTotpSecret,
+  hashPasswordScrypt,
+  verifyPasswordScrypt,
+  verifyTotpCode,
+} from '../../server/security/platformAuth';
+
+test('RBAC role permissions, temporary expiration, and account/folder scopes enforce strict access control', () => {
+  const operatorDef = SYSTEM_ROLE_DEFINITIONS.find((r) => r.slug === 'operator')!;
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const pastIso = new Date(Date.now() - 3600_000).toISOString();
+
+  const activeEff = computeEffectivePermissions(operatorDef, futureIso);
+  assert.equal(activeEff.active, true);
+  assert.equal(activeEff.sensitivePermissions.length, 0);
+
+  const expiredEff = computeEffectivePermissions(operatorDef, pastIso);
+  assert.equal(expiredEff.active, false);
+  assert.equal(Object.keys(expiredEff.modulePermissions).length, 0);
+
+  const opCtx = {
+    user: {
+      id: 'usr-op',
+      email: 'op@ak-telehup.local',
+      displayName: 'مشغل',
+      isPlatformOwner: false,
+      isActive: true,
+      totpEnabled: false,
+      failedLoginAttempts: 0,
+      createdAt: '2026-12-18T00:00:00Z',
+    },
+    activeRoleSlug: 'operator',
+    effectiveModulePermissions: activeEff.modulePermissions,
+    effectiveSensitivePermissions: activeEff.sensitivePermissions,
+    scopedAccountIds: ['acc-1'],
+    scopedFolderIds: [2],
+    membershipExpiresAt: futureIso,
+  };
+
+  assert.equal(hasModuleAccess(opCtx, 'warmer', 'write'), true);
+  assert.equal(hasModuleAccess(opCtx, 'accounts_hub', 'write'), false);
+  assert.equal(hasSensitivePermission(opCtx, 'view_phones'), false);
+  assert.equal(hasSensitivePermission(opCtx, 'export_sessions'), false);
+
+  // Scoped account & folder checks
+  assert.equal(canAccessAccountScope(opCtx, 'acc-1', 1), true);
+  assert.equal(canAccessAccountScope(opCtx, 'acc-9', 2), true);
+  assert.equal(canAccessAccountScope(opCtx, 'acc-9', 1), false);
+
+  // Expired membership denies all access
+  const expiredCtx = { ...opCtx, membershipExpiresAt: pastIso };
+  assert.equal(isMembershipActive(pastIso), false);
+  assert.equal(hasModuleAccess(expiredCtx, 'warmer', 'read'), false);
+  assert.equal(canAccessAccountScope(expiredCtx, 'acc-1', 1), false);
+
+  // Phone masking when view_phones is denied vs allowed
+  assert.equal(maskSensitivePhone('+966501112233', false), '+966••••2233');
+  assert.equal(maskSensitivePhone('+966501112233', true), '+966501112233');
+
+  // Dual approval check prevents non-owner self-approval
+  assert.equal(canApproveRequest(opCtx, { requestedByUserId: 'usr-other', status: 'pending' }).allowed, false);
+  assert.equal(
+    canApproveRequest(
+      { ...opCtx, activeRoleSlug: 'admin' },
+      { requestedByUserId: 'usr-op', status: 'pending' }
+    ).allowed,
+    false
+  );
+  assert.equal(
+    canApproveRequest(
+      { ...opCtx, activeRoleSlug: 'admin' },
+      { requestedByUserId: 'usr-other', status: 'pending' }
+    ).allowed,
+    true
+  );
+});
+
+test('scrypt password hashing, password strength, TOTP RFC 6238, and audit hash chain work deterministically', () => {
+  assert.equal(validatePasswordStrength('weak').valid, false);
+  assert.equal(validatePasswordStrength('onlyletters').valid, false);
+  assert.equal(validatePasswordStrength('StrongPass123').valid, true);
+  assert.equal(normalizeWorkspaceSlug('Workspace Alpha 01!'), 'workspace-alpha-01');
+
+  const hashed = hashPasswordScrypt('AkTeleHup99!');
+  assert.ok(hashed.startsWith('scrypt:v1:'));
+  assert.equal(verifyPasswordScrypt('AkTeleHup99!', hashed), true);
+  assert.equal(verifyPasswordScrypt('WrongPass99!', hashed), false);
+
+  const secret = generateTotpSecret();
+  const ts = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const code = generateTotpCode(secret, ts);
+  assert.match(code, /^\d{6}$/);
+  assert.equal(verifyTotpCode(secret, code, ts), true);
+  assert.equal(verifyTotpCode(secret, '000000', ts, 0), code === '000000');
+
+  const payload = {
+    id: 'aud-1',
+    workspaceId: 'ws-default',
+    actorUserId: 'usr-owner',
+    action: 'role.update',
+    targetType: 'role',
+    targetId: 'role-op',
+    decision: 'allow',
+    detailsJson: '{"ok":true}',
+    createdAt: '2026-12-18T12:00:00Z',
+  };
+  const h1 = computeAuditChainHash('GENESIS', payload);
+  const h2 = computeAuditChainHash('GENESIS', payload);
+  const hTampered = computeAuditChainHash('GENESIS', { ...payload, decision: 'deny' });
+  assert.equal(h1, h2);
+  assert.notEqual(h1, hTampered);
+  assert.equal(h1.length, 64);
+});
+
+import {
+  computeAccountHealthAndRisk,
+  computeOverviewCounters,
+  DEFAULT_ROLE_ELIGIBILITY_MATRIX,
+  evaluateFloodWaitOutcome,
+  filterAndSortAccounts,
+  isRoleEligibleForModule,
+  parseBatchAccountImportPayload,
+  validateTelegramBio,
+  validateTelegramUsername,
+} from './accountVaultLogic';
+
+test('computeAccountHealthAndRisk computes bounded healthScore, inverse riskScore, and 4 hourly stages', () => {
+  const healthy = computeAccountHealthAndRisk({
+    sessionAgeDays: 60,
+    has2FA: true,
+    hasAvatar: true,
+    hasBio: true,
+    warmingHours: 16,
+    state: 'Active',
+    proxyId: 'px-1',
+    unknownSessionsCount: 0,
+    floodWaitEvents24h: 0,
+  });
+  assert.equal(healthy.healthScore, 100);
+  assert.equal(healthy.riskScore, 0);
+  assert.equal(healthy.hourlyBudgetStage, 4);
+
+  const risky = computeAccountHealthAndRisk({
+    sessionAgeDays: 2,
+    has2FA: false,
+    hasAvatar: false,
+    hasBio: false,
+    warmingHours: 0,
+    state: 'PeerFlood',
+    proxyId: null,
+    unknownSessionsCount: 2,
+    floodWaitEvents24h: 2,
+  });
+  assert.equal(risky.healthScore >= 0 && risky.healthScore <= 100, true);
+  assert.equal(risky.healthScore + risky.riskScore, 100);
+  assert.equal(risky.hourlyBudgetStage, 1);
+});
+
+test('evaluateFloodWaitOutcome exits operation >6h, pauses on 3rd 24h event, and NEVER quarantines', () => {
+  const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+
+  const mild = evaluateFloodWaitOutcome({
+    waitSeconds: 300,
+    previousEvents24h: 0,
+    lastFloodAtIso: null,
+    nowMs,
+  });
+  assert.equal(mild.nextState, 'FloodWait');
+  assert.equal(mild.shouldExitOperation, false);
+  assert.equal(mild.quarantineAllowed, false);
+
+  const longWait = evaluateFloodWaitOutcome({
+    waitSeconds: 7 * 3600,
+    previousEvents24h: 0,
+    lastFloodAtIso: null,
+    nowMs,
+  });
+  assert.equal(longWait.nextState, 'FloodWait');
+  assert.equal(longWait.shouldExitOperation, true);
+  assert.equal(longWait.shouldPauseAccount, false);
+  assert.equal(longWait.quarantineAllowed, false);
+
+  const thirdIn24h = evaluateFloodWaitOutcome({
+    waitSeconds: 120,
+    previousEvents24h: 2,
+    lastFloodAtIso: new Date(nowMs - 2 * 3600 * 1000).toISOString(),
+    nowMs,
+  });
+  assert.equal(thirdIn24h.nextState, 'Frozen');
+  assert.equal(thirdIn24h.shouldPauseAccount, true);
+  assert.equal(thirdIn24h.quarantineAllowed, false);
+});
+
+test('isRoleEligibleForModule enforces reserve isolation and matrix rules', () => {
+  assert.equal(isRoleEligibleForModule('reserve', 'warmer', DEFAULT_ROLE_ELIGIBILITY_MATRIX), false);
+  assert.equal(isRoleEligibleForModule('reserve', 'adder', DEFAULT_ROLE_ELIGIBILITY_MATRIX), false);
+  assert.equal(isRoleEligibleForModule('worker', 'adder', DEFAULT_ROLE_ELIGIBILITY_MATRIX), true);
+  assert.equal(isRoleEligibleForModule('commenter', 'engagement', DEFAULT_ROLE_ELIGIBILITY_MATRIX), true);
+  assert.equal(isRoleEligibleForModule('commenter', 'messaging', DEFAULT_ROLE_ELIGIBILITY_MATRIX), false);
+  assert.equal(isRoleEligibleForModule('sender', 'messaging', DEFAULT_ROLE_ELIGIBILITY_MATRIX), true);
+  assert.equal(isRoleEligibleForModule('host', 'creation_tools', DEFAULT_ROLE_ELIGIBILITY_MATRIX), true);
+});
+
+test('computeOverviewCounters & filterAndSortAccounts filter by counter tiles, pool, tag, role, premium, and age', () => {
+  const enriched: TelegramAccount[] = [
+    {
+      ...sampleAccounts[0],
+      poolId: 'pool-gulf',
+      tags: ['خليجي', 'vip'],
+      role: 'sender',
+      isPremium: true,
+      healthScore: 92,
+      riskScore: 8,
+    },
+    {
+      ...sampleAccounts[1],
+      state: 'Warming',
+      poolId: 'pool-warm',
+      tags: ['اختبار'],
+      role: 'reserve',
+      isPremium: false,
+      healthScore: 52,
+      riskScore: 48,
+    },
+    {
+      ...sampleAccounts[2],
+      state: 'Quarantined',
+      quarantineUntilIso: new Date(Date.now() + 3600_000).toISOString(),
+      poolId: 'pool-gulf',
+      tags: ['خليجي'],
+      role: 'worker',
+      isPremium: false,
+      unknownSessionsCount: 1,
+      healthScore: 40,
+      riskScore: 60,
+    },
+  ];
+
+  const counters = computeOverviewCounters(enriched);
+  assert.equal(counters.total, 3);
+  assert.equal(counters.active, 1);
+  assert.equal(counters.warming, 1);
+  assert.equal(counters.quarantined, 1);
+  assert.equal(counters.needs_reauth, 1);
+  assert.equal(counters.premiumCount, 1);
+
+  const byPoolAndPremium = filterAndSortAccounts(enriched, {
+    poolId: 'pool-gulf',
+    premiumOnly: true,
+    tag: 'vip',
+    role: 'sender',
+  });
+  assert.equal(byPoolAndPremium.length, 1);
+  assert.equal(byPoolAndPremium[0].id, 'acc-1');
+});
+
+test('validateTelegramBio, validateTelegramUsername, and parseBatchAccountImportPayload handle CSV and JSON', () => {
+  assert.equal(validateTelegramBio('نبذة قصيرة احترافية').valid, true);
+  assert.equal(validateTelegramBio('x'.repeat(71)).valid, false);
+
+  assert.equal(validateTelegramUsername('@valid_name_99').valid, true);
+  assert.equal(validateTelegramUsername('12bad').valid, false);
+
+  const csvPayload = [
+    'phone,session,2fa,name',
+    '+966501112233,1BVtsOHoBu1234567890abcdefg,Secret2FA,Saad',
+    '+971509998877,short_bad',
+  ].join('\n');
+  const parsedCsv = parseBatchAccountImportPayload(csvPayload);
+  assert.equal(parsedCsv.entries.length, 1);
+  assert.equal(parsedCsv.errors.length, 1);
+  assert.equal(parsedCsv.entries[0].phone, '+966501112233');
+  assert.equal(parsedCsv.entries[0].twoFaPassword, 'Secret2FA');
+
+  const jsonPayload = JSON.stringify([
+    { phone: '+201001112233', session: '1BVtsOHoBu_json_valid_session_payload', format: 'Telethon', twoFaPassword: 'p1' },
+  ]);
+  const parsedJson = parseBatchAccountImportPayload(jsonPayload);
+  assert.equal(parsedJson.entries.length, 1);
+  assert.equal(parsedJson.entries[0].format, 'Telethon');
+  assert.equal(parsedJson.entries[0].twoFaPassword, 'p1');
+});
+
+test('validateProfileSafety, applyAutomationDisclosure, and generateUniqueUsername enforce identity rules', () => {
+  const bad = validateProfileSafety({ firstName: 'Telegram Official Support', username: 'tg_support_bot' });
+  assert.equal(bad.valid, false);
+  assert.equal(bad.errors.length > 0, true);
+
+  const ok = validateProfileSafety({ firstName: 'فهد', lastName: 'العنزي', username: 'fahad_alanazi_22', bio: 'مهتم بالتقنية' });
+  assert.equal(ok.valid, true);
+
+  const disclosed = applyAutomationDisclosure('حساب تواصل رسمي للفريق', true);
+  assert.equal(disclosed.includes('[حساب آلي]'), true);
+  assert.equal([...disclosed].length <= 70, true);
+
+  const uname = generateUniqueUsername('خالد', 'الدوسري', ['khalid_al_dawsari_101'], 101);
+  assert.equal(/^[a-z][a-z0-9_]{4,31}$/.test(uname), true);
+  assert.notEqual(uname, 'khalid_al_dawsari_101');
+});
+
+test('classifySpamBotRestriction, pickBestGeoMatchedProxy, classifyArchiveFileEntries, and computeAccountsAnalyticsSummary', () => {
+  assert.equal(classifySpamBotRestriction('Good news, no limits!', 'Active').category, 'free');
+  assert.equal(classifySpamBotRestriction('Account limited in some countries', 'Active').category, 'geo');
+  assert.equal(classifySpamBotRestriction('Limited until 2026-12-20 UTC', 'FloodWait', '2026-12-20T00:00:00Z').category, 'temporary');
+  assert.equal(classifySpamBotRestriction('Banned permanently', 'Banned').category, 'permanent');
+
+  const testProxies: ProxyNode[] = [
+    { id: 'px-us', protocol: 'SOCKS5', host: '1.1.1.1', port: 1080, country: 'US', status: 'online', latencyMs: 80, assignedAccountCount: 0 },
+    { id: 'px-sa', protocol: 'SOCKS5', host: '2.2.2.2', port: 1080, country: 'SA', status: 'online', latencyMs: 120, assignedAccountCount: 1 },
+    { id: 'px-dead', protocol: 'SOCKS5', host: '3.3.3.3', port: 1080, country: 'SA', status: 'dead', latencyMs: 999, assignedAccountCount: 0 },
+  ];
+  const matched = pickBestGeoMatchedProxy('+966501112233', testProxies, { 'px-us': 0, 'px-sa': 1 });
+  assert.equal(matched?.id, 'px-sa');
+
+  const archiveSummary = classifyArchiveFileEntries([
+    { path: 'acc1/session1.session', sizeBytes: 120 },
+    { path: 'acc1/meta.json', sizeBytes: 200 },
+    { path: 'folderA/tdata/key_datas', sizeBytes: 50 },
+    { path: 'folderA/tdata/D877F783D5D3EF8C/map0', sizeBytes: 80 },
+  ]);
+  assert.equal(archiveSummary.sessionFiles.length, 1);
+  assert.equal(archiveSummary.jsonFiles.length, 1);
+  assert.equal(archiveSummary.tdataRoots.length, 1);
+
+  const summary = computeAccountsAnalyticsSummary(sampleAccounts, testProxies);
+  assert.equal(summary.total, sampleAccounts.length);
+  assert.equal(summary.weeklyRetentionPct >= 0 && summary.weeklyRetentionPct <= 100, true);
+});
+
+
+

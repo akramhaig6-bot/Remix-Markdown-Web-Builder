@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Cpu, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { getFingerprintPlatformDefaults, type FingerprintPlatform } from '../../engine/accountVaultLogic';
+import { apiFetch } from '../../lib/apiClient';
 import type { DeviceFingerprintRecord } from '../../types/omni';
 
 interface FingerprintsDbPanelProps {
@@ -49,7 +50,7 @@ export const FingerprintsDbPanel: React.FC<FingerprintsDbPanelProps> = ({ finger
     setNotice('');
     setError('');
     try {
-      const res = await fetch('/api/fingerprints', {
+      const res = await apiFetch('/api/fingerprints', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -86,7 +87,7 @@ export const FingerprintsDbPanel: React.FC<FingerprintsDbPanelProps> = ({ finger
     setNotice('');
     setError('');
     try {
-      const res = await fetch(`/api/fingerprints/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/fingerprints/${id}`, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر حذف البصمة.');
       await onRefreshState();

@@ -1,6 +1,6 @@
 import React from 'react';
-import { Menu, OctagonAlert, Play, ShieldAlert, Zap } from 'lucide-react';
-import type { ExecutionMode } from '../types/omni';
+import { Building2, Menu, OctagonAlert, Play, ShieldAlert, UserCheck } from 'lucide-react';
+import type { ExecutionMode, OperatorContextSummary, WorkspaceSummary } from '../types/omni';
 
 interface TopCommandBarProps {
   moduleTitle: string;
@@ -16,6 +16,11 @@ interface TopCommandBarProps {
   onTriggerKillSwitch: () => void;
   onResumeAll: () => void;
   onOpenMobileMenu: () => void;
+  workspaces: WorkspaceSummary[];
+  currentWorkspaceId: string;
+  onSwitchWorkspace: (workspaceId: string) => void;
+  operatorContext?: OperatorContextSummary;
+  onOpenAuthModal: () => void;
 }
 
 export const TopCommandBar: React.FC<TopCommandBarProps> = ({
@@ -32,14 +37,19 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   onTriggerKillSwitch,
   onResumeAll,
   onOpenMobileMenu,
+  workspaces,
+  currentWorkspaceId,
+  onSwitchWorkspace,
+  operatorContext,
+  onOpenAuthModal,
 }) => {
   const pingLabel = pingMs !== null ? `${pingMs}ms` : '—';
   const memLabel = memoryMb !== null ? `${memoryMb}MB` : '—';
 
   return (
-    <header className="sticky top-0 z-30 h-14 lg:h-16 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-5 flex items-center justify-between gap-3">
+    <header className="sticky top-0 z-30 h-14 lg:h-16 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3">
       {/* Zone 1: Mobile Menu Trigger + Dynamic Breadcrumb */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           onClick={onOpenMobileMenu}
@@ -63,9 +73,39 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         </div>
       </div>
 
-      {/* Zone 2: Telemetry Summary & Execution Mode Switch (Desktop & Tablet) */}
-      <div className="hidden md:flex items-center gap-4 shrink-0">
-        <div className="hidden xl:flex items-center gap-3 text-xs text-slate-600 border-e border-slate-200 pe-4">
+      {/* Zone 2: Workspace Switcher + Telemetry + Execution Mode */}
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {workspaces.length > 0 && (
+          <div className="flex items-center gap-1.5 border border-slate-200 rounded-lg px-2 py-1 bg-slate-50">
+            <Building2 className="w-3.5 h-3.5 text-slate-500 shrink-0 hidden sm:block" />
+            <select
+              aria-label="تبديل مساحة العمل"
+              value={currentWorkspaceId}
+              onChange={(e) => onSwitchWorkspace(e.target.value)}
+              className="bg-transparent text-xs font-medium text-slate-800 focus:outline-none max-w-[115px] sm:max-w-[160px] truncate"
+            >
+              {workspaces.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.name} ({ws.accountCount ?? 0})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onOpenAuthModal}
+          className="hidden sm:flex min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs text-slate-700 items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          title="تبديل المشغّل أو حالة الجلسة"
+        >
+          <UserCheck className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+          <span className="font-medium max-w-[100px] truncate">
+            {operatorContext?.user?.displayName || 'المالك المحلي'}
+          </span>
+        </button>
+
+        <div className="hidden xl:flex items-center gap-3 text-xs text-slate-600 border-s border-slate-200 ps-3">
           <span className="font-mono-tabular">Ping {pingLabel}</span>
           <span aria-hidden="true">·</span>
           <span className="font-mono-tabular">
@@ -78,7 +118,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         <div
           role="group"
           aria-label="وضع سرعة التشغيل"
-          className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+          className="hidden md:flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
         >
           {(
             [
@@ -93,7 +133,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => onChangeMode(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
@@ -104,15 +144,13 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             );
           })}
         </div>
-      </div>
 
-      {/* Zone 3: Global Kill-Switch */}
-      <div className="flex items-center gap-2 shrink-0">
+        {/* Zone 3: Global Kill-Switch */}
         {killSwitchTriggered ? (
           <button
             type="button"
             onClick={onResumeAll}
-            className="min-h-[40px] px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
             <span>استئناف العمليات</span>
@@ -123,7 +161,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             onClick={onTriggerKillSwitch}
             disabled={!hasRunningTasks}
             aria-label="زر الإيقاف الطارئ العام"
-            className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+            className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
               hasRunningTasks
                 ? 'bg-red-600 hover:bg-red-700 text-white shadow-sm'
                 : 'bg-slate-100 text-slate-400 cursor-not-allowed'

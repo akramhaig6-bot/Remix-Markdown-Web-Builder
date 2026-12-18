@@ -6,37 +6,48 @@ import {
   Flame,
   Filter,
   Globe2,
+  HeartPulse,
+  Inbox,
+  Layers,
+  Megaphone,
+  MessageSquare,
+  Network,
   Send,
-  Server,
   ShieldCheck,
-  TrendingUp,
+  Sparkles,
   UserPlus,
+  Wrench,
   X,
 } from 'lucide-react';
 import { MODULES } from '../data/navigation';
-import type { ExecutionMode, ModuleId } from '../types/omni';
+import type { AkModuleId, ExecutionMode } from '../types/omni';
 
 interface SidebarNavProps {
-  activeModule: ModuleId;
+  activeModule: AkModuleId;
   activeSubModule: string;
-  onSelect: (moduleId: ModuleId, subModuleId: string) => void;
+  onSelect: (moduleId: AkModuleId, subModuleId: string) => void;
   mobileDrawerOpen: boolean;
   onCloseMobileDrawer: () => void;
   executionMode: ExecutionMode;
   onChangeMode: (mode: ExecutionMode) => void;
 }
 
-const MODULE_ICONS: Record<ModuleId, React.ReactNode> = {
-  command: <Activity className="w-4 h-4 shrink-0" />,
-  vault: <ShieldCheck className="w-4 h-4 shrink-0" />,
+const MODULE_ICONS: Record<AkModuleId, React.ReactNode> = {
+  accounts_hub: <ShieldCheck className="w-4 h-4 shrink-0" />,
+  proxies_hub: <Network className="w-4 h-4 shrink-0" />,
   warmer: <Flame className="w-4 h-4 shrink-0" />,
+  health_protection: <HeartPulse className="w-4 h-4 shrink-0" />,
   scraper: <Globe2 className="w-4 h-4 shrink-0" />,
   audience: <Filter className="w-4 h-4 shrink-0" />,
   adder: <UserPlus className="w-4 h-4 shrink-0" />,
-  outreach: <Send className="w-4 h-4 shrink-0" />,
-  growth: <TrendingUp className="w-4 h-4 shrink-0" />,
+  messaging: <Send className="w-4 h-4 shrink-0" />,
+  publishing: <Megaphone className="w-4 h-4 shrink-0" />,
+  engagement: <Sparkles className="w-4 h-4 shrink-0" />,
+  creation_tools: <Wrench className="w-4 h-4 shrink-0" />,
+  campaign_orchestrator: <Activity className="w-4 h-4 shrink-0" />,
+  inbox: <Inbox className="w-4 h-4 shrink-0" />,
   analytics: <BarChart3 className="w-4 h-4 shrink-0" />,
-  infrastructure: <Server className="w-4 h-4 shrink-0" />,
+  platform: <Layers className="w-4 h-4 shrink-0" />,
 };
 
 export const SidebarNav: React.FC<SidebarNavProps> = ({
@@ -52,9 +63,12 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     <div className="flex flex-col h-full bg-white border-e border-slate-200">
       {/* Brand Title */}
       <div className="h-14 lg:h-16 px-4 border-b border-slate-200 flex items-center justify-between shrink-0">
-        <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
-          Telegram Omni-Suite
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <MessageSquare className="w-4 h-4 text-sky-600 shrink-0" />
+          <span className="text-base font-bold tracking-tight text-slate-900 truncate">
+            Ak-TeleHup
+          </span>
+        </div>
         <button
           type="button"
           onClick={onCloseMobileDrawer}

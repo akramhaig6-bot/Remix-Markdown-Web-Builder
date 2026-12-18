@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import fs from 'fs';
@@ -6,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AccountContactEntry,
   AccountFolder,
+  AccountPrivacySettings,
+  AccountRole,
   AiProvider,
   ApiKeyEntry,
   AudienceLead,
@@ -19,6 +22,7 @@ import type {
   FollowUpRule,
   InboxThread,
   LiveTask,
+  OperatorContextSummary,
   ProxyNode,
   ScheduledPostEntry,
   SmsProviderConfigSummary,
@@ -30,9 +34,43 @@ import type {
   WarmingPlanType,
   WorkSchedule,
 } from '../src/types/omni';
-import { extractPhoneCountryCode, type SmsProviderId } from '../src/engine/accountVaultLogic';
+import {
+  computeAccountHealthAndRisk,
+  extractPhoneCountryCode,
+  type SmsProviderId,
+} from '../src/engine/accountVaultLogic';
+import {
+  canAccessAccountScope,
+  hasSensitivePermission,
+  maskSensitivePhone,
+} from '../src/engine/platformRbacLogic';
 import { buildGradualWarmingMatrix, getWarmingPlanTotalDays } from '../src/engine/warmingAndScraperLogic';
 import { runOmniSuiteMigrations } from './db/migrations';
+import { createPlatformRepository } from './db/platformRepo';
+import { createAccountsRepository } from './db/accountsRepo';
+
+interface RequestScopeContext {
+  workspaceId: string;
+  operatorContext?: OperatorContextSummary;
+}
+
+const workspaceScopeStorage = new AsyncLocalStorage<RequestScopeContext>();
+
+export function runWithWorkspaceScope<T>(
+  workspaceId: string,
+  fn: () => T,
+  operatorContext?: OperatorContextSummary
+): T {
+  return workspaceScopeStorage.run({ workspaceId: workspaceId || 'ws-default', operatorContext }, fn);
+}
+
+export function getCurrentWorkspaceId(explicitWorkspaceId?: string): string {
+  return explicitWorkspaceId || workspaceScopeStorage.getStore()?.workspaceId || 'ws-default';
+}
+
+export function getCurrentOperatorContext(): OperatorContextSummary | undefined {
+  return workspaceScopeStorage.getStore()?.operatorContext;
+}
 
 const stateBus = new EventEmitter();
 stateBus.setMaxListeners(50);
@@ -308,7 +346,7 @@ const DEFAULT_AUTO_WARMER: AutoWarmerConfig = {
   lastRunIso: null,
 };
 
-export function getSetting<T>(key: string, fallback: T): T {
+export function getGlobalSetting<T>(key: string, fallback: T): T {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value?: string } | undefined;
   if (!row?.value) return fallback;
   try {
@@ -318,11 +356,64 @@ export function getSetting<T>(key: string, fallback: T): T {
   }
 }
 
-export function setSetting(key: string, value: unknown): void {
+export function setGlobalSetting(key: string, value: unknown): void {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
     key,
     JSON.stringify(value)
   );
+  notifyStateChanged();
+}
+
+export const platformRepo = createPlatformRepository({
+  db,
+  sealSecret,
+  unsealSecret,
+  getGlobalSetting,
+  setGlobalSetting,
+  notifyStateChanged,
+});
+
+export const accountsRepo = createAccountsRepository({
+  db,
+  getCurrentWorkspaceId,
+  getSetting,
+  setSetting,
+  sealSecret,
+  unsealSecret,
+  notifyStateChanged,
+});
+
+export function getSetting<T>(key: string, fallback: T, workspaceId?: string): T {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const wsRow = db
+    .prepare('SELECT value FROM workspace_settings WHERE workspace_id = ? AND key = ?')
+    .get(wsId, key) as { value?: string } | undefined;
+  if (wsRow?.value) {
+    try {
+      return JSON.parse(wsRow.value) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  if (wsId === 'ws-default') {
+    return getGlobalSetting(key, fallback);
+  }
+  return fallback;
+}
+
+export function setSetting(key: string, value: unknown, workspaceId?: string): void {
+  const wsId = getCurrentWorkspaceId(workspaceId);
+  const json = JSON.stringify(value);
+  db.prepare(
+    `INSERT INTO workspace_settings (workspace_id, key, value) VALUES (?, ?, ?)
+     ON CONFLICT(workspace_id, key) DO UPDATE SET value = excluded.value`
+  ).run(wsId, key, json);
+  if (wsId === 'ws-default') {
+    db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+      key,
+      json
+    );
+  }
   notifyStateChanged();
 }
 
@@ -479,24 +570,35 @@ export function saveExtendedSystemSettings(
 }
 
 export function incrementDailyStat(field: 'adds' | 'dms' | 'scrapes' | 'errors', amount = 1, dateStr?: string): void {
+  const wsId = getCurrentWorkspaceId();
   const date = dateStr || new Date().toISOString().slice(0, 10);
-  db.prepare(`INSERT OR IGNORE INTO daily_stats (date, adds, dms, scrapes, errors) VALUES (?, 0, 0, 0, 0)`).run(date);
+  db.prepare(
+    `INSERT OR IGNORE INTO workspace_daily_stats (workspace_id, date, adds, dms, scrapes, errors) VALUES (?, ?, 0, 0, 0, 0)`
+  ).run(wsId, date);
   if (field === 'adds') {
-    db.prepare('UPDATE daily_stats SET adds = adds + ? WHERE date = ?').run(amount, date);
+    db.prepare('UPDATE workspace_daily_stats SET adds = adds + ? WHERE workspace_id = ? AND date = ?').run(amount, wsId, date);
   } else if (field === 'dms') {
-    db.prepare('UPDATE daily_stats SET dms = dms + ? WHERE date = ?').run(amount, date);
+    db.prepare('UPDATE workspace_daily_stats SET dms = dms + ? WHERE workspace_id = ? AND date = ?').run(amount, wsId, date);
   } else if (field === 'scrapes') {
-    db.prepare('UPDATE daily_stats SET scrapes = scrapes + ? WHERE date = ?').run(amount, date);
+    db.prepare('UPDATE workspace_daily_stats SET scrapes = scrapes + ? WHERE workspace_id = ? AND date = ?').run(amount, wsId, date);
   } else {
-    db.prepare('UPDATE daily_stats SET errors = errors + ? WHERE date = ?').run(amount, date);
+    db.prepare('UPDATE workspace_daily_stats SET errors = errors + ? WHERE workspace_id = ? AND date = ?').run(amount, wsId, date);
+  }
+  if (wsId === 'ws-default') {
+    db.prepare(`INSERT OR IGNORE INTO daily_stats (date, adds, dms, scrapes, errors) VALUES (?, 0, 0, 0, 0)`).run(date);
+    if (field === 'adds') db.prepare('UPDATE daily_stats SET adds = adds + ? WHERE date = ?').run(amount, date);
+    else if (field === 'dms') db.prepare('UPDATE daily_stats SET dms = dms + ? WHERE date = ?').run(amount, date);
+    else if (field === 'scrapes') db.prepare('UPDATE daily_stats SET scrapes = scrapes + ? WHERE date = ?').run(amount, date);
+    else db.prepare('UPDATE daily_stats SET errors = errors + ? WHERE date = ?').run(amount, date);
   }
   notifyStateChanged();
 }
 
 export function listDailyStats(days = 14): DailyStatEntry[] {
+  const wsId = getCurrentWorkspaceId();
   const rows = db
-    .prepare('SELECT date, adds, dms, scrapes, errors FROM daily_stats ORDER BY date DESC LIMIT ?')
-    .all(days) as Array<Record<string, unknown>>;
+    .prepare('SELECT date, adds, dms, scrapes, errors FROM workspace_daily_stats WHERE workspace_id = ? ORDER BY date DESC LIMIT ?')
+    .all(wsId, days) as Array<Record<string, unknown>>;
   return rows
     .map((r) => ({
       date: String(r.date),
@@ -509,7 +611,10 @@ export function listDailyStats(days = 14): DailyStatEntry[] {
 }
 
 export function listScheduledPosts(): ScheduledPostEntry[] {
-  const rows = db.prepare('SELECT * FROM scheduled_posts ORDER BY scheduleAtIso ASC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM scheduled_posts WHERE workspace_id = ? ORDER BY scheduleAtIso ASC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     botId: String(r.botId),
@@ -525,9 +630,10 @@ export function listScheduledPosts(): ScheduledPostEntry[] {
 }
 
 export function insertScheduledPost(post: ScheduledPostEntry): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    `INSERT INTO scheduled_posts (id, botId, chatId, text, mediaUrl, buttonText, buttonUrl, scheduleAtIso, status, lastError)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO scheduled_posts (id, botId, chatId, text, mediaUrl, buttonText, buttonUrl, scheduleAtIso, status, lastError, workspace_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     post.id,
     post.botId,
@@ -538,28 +644,37 @@ export function insertScheduledPost(post: ScheduledPostEntry): void {
     post.buttonUrl ?? null,
     post.scheduleAtIso,
     post.status,
-    post.lastError ?? null
+    post.lastError ?? null,
+    wsId
   );
   notifyStateChanged();
 }
 
 export function updateScheduledPostStatus(id: string, status: ScheduledPostEntry['status'], lastError?: string): void {
-  db.prepare('UPDATE scheduled_posts SET status = ?, lastError = ? WHERE id = ?').run(status, lastError ?? null, id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('UPDATE scheduled_posts SET status = ?, lastError = ? WHERE id = ? AND workspace_id = ?').run(
+    status,
+    lastError ?? null,
+    id,
+    wsId
+  );
   notifyStateChanged();
 }
 
 export function deleteScheduledPost(id: string): void {
-  db.prepare('DELETE FROM scheduled_posts WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM scheduled_posts WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function listProxies(): ProxyNode[] {
+  const wsId = getCurrentWorkspaceId();
   const rows = db
     .prepare(
-      `SELECT p.*, (SELECT COUNT(*) FROM accounts a WHERE a.proxyId = p.id) AS liveAssignedCount
-       FROM proxies p ORDER BY p.rowid DESC`
+      `SELECT p.*, (SELECT COUNT(*) FROM accounts a WHERE a.proxyId = p.id AND a.workspace_id = ?) AS liveAssignedCount
+       FROM proxies p WHERE p.workspace_id = ? ORDER BY p.rowid DESC`
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(wsId, wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     protocol: r.protocol as ProxyNode['protocol'],
@@ -576,12 +691,13 @@ export function listProxies(): ProxyNode[] {
 export function getProxyById(
   id: string
 ): (ProxyNode & { username?: string; password?: string; secret?: string }) | null {
+  const wsId = getCurrentWorkspaceId();
   const r = db
     .prepare(
-      `SELECT p.*, (SELECT COUNT(*) FROM accounts a WHERE a.proxyId = p.id) AS liveAssignedCount
-       FROM proxies p WHERE p.id = ?`
+      `SELECT p.*, (SELECT COUNT(*) FROM accounts a WHERE a.proxyId = p.id AND a.workspace_id = ?) AS liveAssignedCount
+       FROM proxies p WHERE p.id = ? AND p.workspace_id = ?`
     )
-    .get(id) as Record<string, unknown> | undefined;
+    .get(wsId, id, wsId) as Record<string, unknown> | undefined;
   if (!r) return null;
   const pwd = unsealSecret(r.password ? String(r.password) : null);
   const sec = unsealSecret(r.secret ? String(r.secret) : null);
@@ -601,9 +717,10 @@ export function getProxyById(
 }
 
 export function upsertProxy(p: ProxyNode & { username?: string; password?: string; secret?: string }): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    `INSERT INTO proxies (id, protocol, host, port, username, password, secret, country, latencyMs, status, assignedAccountCount)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO proxies (id, protocol, host, port, username, password, secret, country, latencyMs, status, assignedAccountCount, workspace_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        protocol = excluded.protocol,
        host = excluded.host,
@@ -624,19 +741,24 @@ export function upsertProxy(p: ProxyNode & { username?: string; password?: strin
     p.country,
     p.latencyMs,
     p.status,
-    p.assignedAccountCount
+    p.assignedAccountCount,
+    wsId
   );
   notifyStateChanged();
 }
 
 export function deleteProxy(id: string): void {
-  db.prepare('UPDATE accounts SET proxyId = NULL WHERE proxyId = ?').run(id);
-  db.prepare('DELETE FROM proxies WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('UPDATE accounts SET proxyId = NULL WHERE proxyId = ? AND workspace_id = ?').run(id, wsId);
+  db.prepare('DELETE FROM proxies WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function listApiKeys(maskHash = true): ApiKeyEntry[] {
-  const rows = db.prepare('SELECT * FROM api_keys ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM api_keys WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => {
     const rawHash = unsealSecret(String(r.apiHash));
     const masked = rawHash.length > 8 ? `${rawHash.slice(0, 4)}••••••••${rawHash.slice(-4)}` : '••••••••';
@@ -652,7 +774,10 @@ export function listApiKeys(maskHash = true): ApiKeyEntry[] {
 }
 
 export function getApiKeyById(id: string): ApiKeyEntry | null {
-  const r = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const r = db.prepare('SELECT * FROM api_keys WHERE id = ? AND workspace_id = ?').get(id, wsId) as
+    | Record<string, unknown>
+    | undefined;
   if (!r) return null;
   return {
     id: String(r.id),
@@ -665,19 +790,24 @@ export function getApiKeyById(id: string): ApiKeyEntry | null {
 }
 
 export function insertApiKey(k: ApiKeyEntry): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    'INSERT INTO api_keys (id, apiId, apiHash, appTitle, boundProxyId, createdAt) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(k.id, k.apiId, sealSecret(k.apiHash) ?? k.apiHash, k.appTitle, k.boundProxyId, k.createdAt);
+    'INSERT INTO api_keys (id, apiId, apiHash, appTitle, boundProxyId, createdAt, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(k.id, k.apiId, sealSecret(k.apiHash) ?? k.apiHash, k.appTitle, k.boundProxyId, k.createdAt, wsId);
   notifyStateChanged();
 }
 
 export function deleteApiKey(id: string): void {
-  db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM api_keys WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function listBotTokens(): BotTokenEntry[] {
-  const rows = db.prepare('SELECT * FROM bot_tokens ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM bot_tokens WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => {
     const tok = unsealSecret(String(r.token));
     const maskedToken = tok.length > 12 ? `${tok.slice(0, 6)}••••${tok.slice(-4)}` : '••••';
@@ -692,7 +822,10 @@ export function listBotTokens(): BotTokenEntry[] {
 }
 
 export function getBotTokenById(id: string): StoredBotTokenRow | null {
-  const r = db.prepare('SELECT * FROM bot_tokens WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const r = db.prepare('SELECT * FROM bot_tokens WHERE id = ? AND workspace_id = ?').get(id, wsId) as
+    | Record<string, unknown>
+    | undefined;
   if (!r) return null;
   const tok = unsealSecret(String(r.token));
   return {
@@ -706,15 +839,17 @@ export function getBotTokenById(id: string): StoredBotTokenRow | null {
 }
 
 export function insertBotToken(b: StoredBotTokenRow): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    `INSERT INTO bot_tokens (id, botUsername, botName, token, createdAt) VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO bot_tokens (id, botUsername, botName, token, createdAt, workspace_id) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET botUsername = excluded.botUsername, botName = excluded.botName, token = excluded.token`
-  ).run(b.id, b.botUsername, b.botName, sealSecret(b.token) ?? b.token, b.createdAt);
+  ).run(b.id, b.botUsername, b.botName, sealSecret(b.token) ?? b.token, b.createdAt, wsId);
   notifyStateChanged();
 }
 
 export function deleteBotToken(id: string): void {
-  db.prepare('DELETE FROM bot_tokens WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM bot_tokens WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
@@ -730,33 +865,114 @@ function mapAccountRow(r: Record<string, unknown>, includeSession: boolean): Sto
   } catch {
     // keep fallback
   }
+  let tags: string[] = [];
+  if (r.tags_json) {
+    try {
+      const parsed = JSON.parse(String(r.tags_json));
+      if (Array.isArray(parsed)) tags = parsed.map((t) => String(t));
+    } catch {
+      tags = [];
+    }
+  }
+  let privacySettings: AccountPrivacySettings | undefined;
+  if (r.privacy_settings_json) {
+    try {
+      privacySettings = JSON.parse(String(r.privacy_settings_json)) as AccountPrivacySettings;
+    } catch {
+      privacySettings = undefined;
+    }
+  }
+
   const plainSession = r.sessionString ? unsealSecret(String(r.sessionString)) : '';
+  const state = r.state as TelegramAccount['state'];
+  const sessionAgeDays = Number(r.sessionAgeDays ?? 1);
+  const warmingHours = Number(r.warmingHours ?? 0);
+  const has2FA = Boolean(r.has2FA);
+  const hasAvatar = Boolean(r.hasAvatar);
+  const hasBio = Boolean(r.hasBio);
+  const proxyId = r.proxyId ? String(r.proxyId) : null;
+  const residentialProxyMode = Boolean(r.residential_proxy_mode);
+  const unknownSessionsCount = Number(r.unknown_sessions_count ?? 0);
+  const floodWaitEvents24h = Number(r.flood_wait_events_24h ?? 0);
+
+  const computed = computeAccountHealthAndRisk({
+    sessionAgeDays,
+    has2FA,
+    hasAvatar,
+    avatarHash: r.avatar_hash ? String(r.avatar_hash) : null,
+    hasBio,
+    warmingHours,
+    state,
+    proxyId,
+    residentialProxyMode,
+    unknownSessionsCount,
+    floodWaitEvents24h,
+  });
+
+  const trustScore = Number(r.trustScore ?? computed.healthScore);
+  const healthScore =
+    r.health_score !== null && r.health_score !== undefined ? Number(r.health_score) : trustScore;
+  const riskScore =
+    r.risk_score !== null && r.risk_score !== undefined ? Number(r.risk_score) : Math.max(0, 100 - healthScore);
+
+  const validRoles: AccountRole[] = ['worker', 'reserve', 'commenter', 'sender', 'host'];
+  const rawRole = String(r.role ?? 'worker') as AccountRole;
+  const role: AccountRole = validRoles.includes(rawRole) ? rawRole : 'worker';
+
   const base: StoredAccountRow = {
     id: String(r.id),
     phone: String(r.phone),
     displayName: String(r.displayName),
     username: String(r.username),
-    state: r.state as TelegramAccount['state'],
+    state,
     sessionFormat: r.sessionFormat as TelegramAccount['sessionFormat'],
-    proxyId: r.proxyId ? String(r.proxyId) : null,
+    proxyId,
     apiKeyId: r.apiKeyId ? String(r.apiKeyId) : null,
     fingerprint: fp,
-    has2FA: Boolean(r.has2FA),
-    hasAvatar: Boolean(r.hasAvatar),
-    hasBio: Boolean(r.hasBio),
+    has2FA,
+    hasAvatar,
+    hasBio,
     bio: r.bio ? String(r.bio) : undefined,
-    sessionAgeDays: Number(r.sessionAgeDays),
-    warmingHours: Number(r.warmingHours),
-    trustScore: Number(r.trustScore),
-    dailyAddsUsed: Number(r.dailyAddsUsed),
-    dailyAddsCap: Number(r.dailyAddsCap),
-    dailyDmsUsed: Number(r.dailyDmsUsed),
-    floodWaitSeconds: Number(r.floodWaitSeconds),
+    sessionAgeDays,
+    warmingHours,
+    trustScore,
+    healthScore,
+    riskScore,
+    dailyAddsUsed: Number(r.dailyAddsUsed ?? 0),
+    dailyAddsCap: Number(r.dailyAddsCap ?? 35),
+    dailyDmsUsed: Number(r.dailyDmsUsed ?? 0),
+    dailyDmsCap: Number(r.daily_dms_cap ?? 25),
+    dailyJoinsUsed: Number(r.daily_joins_used ?? 0),
+    dailyJoinsCap: Number(r.daily_joins_cap ?? 15),
+    floodWaitSeconds: Number(r.floodWaitSeconds ?? 0),
+    floodWaitEvents24h,
+    floodWaitLastAt: r.flood_wait_last_at ? String(r.flood_wait_last_at) : null,
     quarantineUntilIso: r.quarantineUntilIso ? String(r.quarantineUntilIso) : null,
-    spamBotSummary: String(r.spamBotSummary),
+    spamBotSummary: String(r.spamBotSummary ?? ''),
     lastCheckedAt: String(r.lastCheckedAt),
     hasConnectedSession: Boolean(plainSession && plainSession.length > 10),
     folderId: r.folder_id !== null && r.folder_id !== undefined ? Number(r.folder_id) : 1,
+    poolId: r.pool_id ? String(r.pool_id) : null,
+    tags,
+    role,
+    isPremium: Boolean(r.is_premium),
+    currentModule: r.current_module ? String(r.current_module) : null,
+    joinedPanelAt: r.joined_panel_at ? String(r.joined_panel_at) : String(r.lastCheckedAt),
+    lastProfileEditAt: r.last_profile_edit_at ? String(r.last_profile_edit_at) : null,
+    birthdate: r.birthdate ? String(r.birthdate) : null,
+    personalChannel: r.personal_channel ? String(r.personal_channel) : null,
+    hourlyBudgetStage: (([1, 2, 3, 4].includes(Number(r.hourly_budget_stage))
+      ? Number(r.hourly_budget_stage)
+      : computed.hourlyBudgetStage) as 1 | 2 | 3 | 4),
+    residentialProxyMode,
+    hasRecoveryEmail: Boolean(r.has_recovery_email),
+    recoveryEmailHint: r.recovery_email_hint ? String(r.recovery_email_hint) : null,
+    hasStored2faPassword: Boolean(r.two_fa_password_sealed),
+    unknownSessionsCount,
+    lastAuditAt: r.last_audit_at ? String(r.last_audit_at) : null,
+    privacySettings,
+    isArchived: Boolean(r.is_archived),
+    isDisabled: Boolean(r.is_disabled),
     phoneCountryCode: r.phone_country_code ? String(r.phone_country_code) : undefined,
     unfreezeDate: r.unfreeze_date ? String(r.unfreeze_date) : null,
     silentCheckStatus: r.silent_check_status ? String(r.silent_check_status) : undefined,
@@ -765,6 +981,8 @@ function mapAccountRow(r: Record<string, unknown>, includeSession: boolean): Sto
     totalInvitesCount: Number(r.total_invites_count ?? 0),
     totalDmsCount: Number(r.total_dms_count ?? 0),
     totalJoinsCount: Number(r.total_joins_count ?? 0),
+    totalCommentsCount: Number(r.total_comments_count ?? 0),
+    stopsCount: Number(r.stops_count ?? 0),
   };
   if (includeSession && plainSession) {
     base.sessionString = plainSession;
@@ -773,19 +991,42 @@ function mapAccountRow(r: Record<string, unknown>, includeSession: boolean): Sto
 }
 
 export function listAccounts(includeSession = false): StoredAccountRow[] {
-  const rows = db.prepare('SELECT * FROM accounts ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM accounts WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => mapAccountRow(r, includeSession));
 }
 
 export function getAccountById(id: string, includeSession = false): StoredAccountRow | null {
-  const r = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const r = db.prepare('SELECT * FROM accounts WHERE id = ? AND workspace_id = ?').get(id, wsId) as
+    | Record<string, unknown>
+    | undefined;
   return r ? mapAccountRow(r, includeSession) : null;
 }
 
 export function upsertAccount(acc: StoredAccountRow): void {
+  const wsId = getCurrentWorkspaceId();
   const folderId = acc.folderId ?? 1;
   const phoneCountryCode = acc.phoneCountryCode ?? (extractPhoneCountryCode(acc.phone) || null);
   const appVersion = acc.appVersion ?? acc.fingerprint?.appVersion ?? null;
+  const computed = computeAccountHealthAndRisk({
+    sessionAgeDays: acc.sessionAgeDays,
+    has2FA: acc.has2FA,
+    hasAvatar: acc.hasAvatar,
+    hasBio: acc.hasBio,
+    warmingHours: acc.warmingHours,
+    state: acc.state,
+    proxyId: acc.proxyId,
+    residentialProxyMode: acc.residentialProxyMode,
+    unknownSessionsCount: acc.unknownSessionsCount,
+    floodWaitEvents24h: acc.floodWaitEvents24h,
+  });
+  const healthScore = acc.healthScore ?? acc.trustScore ?? computed.healthScore;
+  const riskScore = acc.riskScore ?? Math.max(0, 100 - healthScore);
+  const joinedPanelAt = acc.joinedPanelAt || acc.lastCheckedAt || new Date().toISOString();
+
   db.prepare(
     `INSERT INTO accounts (
       id, phone, displayName, username, state, sessionFormat, sessionString,
@@ -793,8 +1034,18 @@ export function upsertAccount(acc: StoredAccountRow): void {
       sessionAgeDays, warmingHours, trustScore, dailyAddsUsed, dailyAddsCap,
       dailyDmsUsed, floodWaitSeconds, quarantineUntilIso, spamBotSummary, lastCheckedAt,
       folder_id, phone_country_code, unfreeze_date, silent_check_status, app_version,
-      profile_gender, total_invites_count, total_dms_count, total_joins_count
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      profile_gender, total_invites_count, total_dms_count, total_joins_count,
+      pool_id, tags_json, role, is_premium, health_score, risk_score, current_module,
+      joined_panel_at, last_profile_edit_at, birthdate, personal_channel,
+      hourly_budget_stage, residential_proxy_mode, recovery_email_hint, has_recovery_email,
+      unknown_sessions_count, last_audit_at, privacy_settings_json, is_archived, is_disabled,
+      daily_dms_cap, daily_joins_used, daily_joins_cap, flood_wait_events_24h,
+      flood_wait_last_at, total_comments_count, stops_count, avatar_hash, workspace_id
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    )
     ON CONFLICT(id) DO UPDATE SET
       phone = excluded.phone,
       displayName = excluded.displayName,
@@ -827,7 +1078,35 @@ export function upsertAccount(acc: StoredAccountRow): void {
       profile_gender = COALESCE(excluded.profile_gender, accounts.profile_gender),
       total_invites_count = MAX(COALESCE(accounts.total_invites_count, 0), excluded.total_invites_count),
       total_dms_count = MAX(COALESCE(accounts.total_dms_count, 0), excluded.total_dms_count),
-      total_joins_count = MAX(COALESCE(accounts.total_joins_count, 0), excluded.total_joins_count)`
+      total_joins_count = MAX(COALESCE(accounts.total_joins_count, 0), excluded.total_joins_count),
+      pool_id = excluded.pool_id,
+      tags_json = excluded.tags_json,
+      role = excluded.role,
+      is_premium = excluded.is_premium,
+      health_score = excluded.health_score,
+      risk_score = excluded.risk_score,
+      current_module = excluded.current_module,
+      joined_panel_at = COALESCE(accounts.joined_panel_at, excluded.joined_panel_at),
+      last_profile_edit_at = COALESCE(excluded.last_profile_edit_at, accounts.last_profile_edit_at),
+      birthdate = COALESCE(excluded.birthdate, accounts.birthdate),
+      personal_channel = COALESCE(excluded.personal_channel, accounts.personal_channel),
+      hourly_budget_stage = excluded.hourly_budget_stage,
+      residential_proxy_mode = excluded.residential_proxy_mode,
+      recovery_email_hint = COALESCE(excluded.recovery_email_hint, accounts.recovery_email_hint),
+      has_recovery_email = MAX(COALESCE(accounts.has_recovery_email, 0), excluded.has_recovery_email),
+      unknown_sessions_count = excluded.unknown_sessions_count,
+      last_audit_at = COALESCE(excluded.last_audit_at, accounts.last_audit_at),
+      privacy_settings_json = COALESCE(excluded.privacy_settings_json, accounts.privacy_settings_json),
+      is_archived = excluded.is_archived,
+      is_disabled = excluded.is_disabled,
+      daily_dms_cap = excluded.daily_dms_cap,
+      daily_joins_used = excluded.daily_joins_used,
+      daily_joins_cap = excluded.daily_joins_cap,
+      flood_wait_events_24h = excluded.flood_wait_events_24h,
+      flood_wait_last_at = COALESCE(excluded.flood_wait_last_at, accounts.flood_wait_last_at),
+      total_comments_count = MAX(COALESCE(accounts.total_comments_count, 0), excluded.total_comments_count),
+      stops_count = MAX(COALESCE(accounts.stops_count, 0), excluded.stops_count),
+      avatar_hash = COALESCE(excluded.avatar_hash, accounts.avatar_hash)`
   ).run(
     acc.id,
     acc.phone,
@@ -845,7 +1124,7 @@ export function upsertAccount(acc: StoredAccountRow): void {
     acc.bio ?? null,
     acc.sessionAgeDays,
     acc.warmingHours,
-    acc.trustScore,
+    healthScore,
     acc.dailyAddsUsed,
     acc.dailyAddsCap,
     acc.dailyDmsUsed,
@@ -861,18 +1140,51 @@ export function upsertAccount(acc: StoredAccountRow): void {
     acc.profileGender ?? null,
     acc.totalInvitesCount ?? 0,
     acc.totalDmsCount ?? 0,
-    acc.totalJoinsCount ?? 0
+    acc.totalJoinsCount ?? 0,
+    acc.poolId ?? null,
+    JSON.stringify(acc.tags ?? []),
+    acc.role ?? 'worker',
+    acc.isPremium ? 1 : 0,
+    healthScore,
+    riskScore,
+    acc.currentModule ?? null,
+    joinedPanelAt,
+    acc.lastProfileEditAt ?? null,
+    acc.birthdate ?? null,
+    acc.personalChannel ?? null,
+    acc.hourlyBudgetStage ?? computed.hourlyBudgetStage,
+    acc.residentialProxyMode ? 1 : 0,
+    acc.recoveryEmailHint ?? null,
+    acc.hasRecoveryEmail ? 1 : 0,
+    acc.unknownSessionsCount ?? 0,
+    acc.lastAuditAt ?? null,
+    acc.privacySettings ? JSON.stringify(acc.privacySettings) : null,
+    acc.isArchived ? 1 : 0,
+    acc.isDisabled ? 1 : 0,
+    acc.dailyDmsCap ?? 25,
+    acc.dailyJoinsUsed ?? 0,
+    acc.dailyJoinsCap ?? 15,
+    acc.floodWaitEvents24h ?? 0,
+    acc.floodWaitLastAt ?? null,
+    acc.totalCommentsCount ?? 0,
+    acc.stopsCount ?? 0,
+    acc.avatarHash ?? null,
+    wsId
   );
   notifyStateChanged();
 }
 
 export function deleteAccount(id: string): void {
-  db.prepare('DELETE FROM accounts WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM accounts WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function listLeads(): AudienceLead[] {
-  const rows = db.prepare('SELECT * FROM leads ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM leads WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     userId: String(r.userId),
@@ -897,12 +1209,13 @@ export function listLeads(): AudienceLead[] {
 }
 
 export function upsertLeads(leads: AudienceLead[]): void {
+  const wsId = getCurrentWorkspaceId();
   const stmt = db.prepare(
     `INSERT INTO leads (
       id, userId, username, displayName, bio, phone, isBot, isAdmin, isDeleted,
       hasPhoto, isPremium, lastSeen, sourceGroup, recentMessage,
-      aiScore, aiCategory, aiLanguage, aiReason, inDmFallbackQueue
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      aiScore, aiCategory, aiLanguage, aiReason, inDmFallbackQueue, workspace_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       username = excluded.username,
       displayName = excluded.displayName,
@@ -939,27 +1252,33 @@ export function upsertLeads(leads: AudienceLead[]): void {
       l.aiCategory ?? null,
       l.aiLanguage ?? null,
       l.aiReason ?? null,
-      l.inDmFallbackQueue ? 1 : 0
+      l.inDmFallbackQueue ? 1 : 0,
+      wsId
     );
   }
   notifyStateChanged();
 }
 
 export function deleteLeadById(id: string): void {
-  db.prepare('DELETE FROM leads WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM leads WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function clearLeadsByIds(ids: string[]): void {
-  const stmt = db.prepare('DELETE FROM leads WHERE id = ?');
+  const wsId = getCurrentWorkspaceId();
+  const stmt = db.prepare('DELETE FROM leads WHERE id = ? AND workspace_id = ?');
   for (const id of ids) {
-    stmt.run(id);
+    stmt.run(id, wsId);
   }
   notifyStateChanged();
 }
 
 export function listThreads(): InboxThread[] {
-  const tRows = db.prepare('SELECT * FROM threads ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const tRows = db
+    .prepare('SELECT * FROM threads WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   const mStmt = db.prepare('SELECT * FROM messages WHERE threadId = ? ORDER BY rowid ASC');
   return tRows.map((r) => {
     const msgs = mStmt.all(String(r.id)) as Array<Record<string, unknown>>;
@@ -997,9 +1316,10 @@ export function upsertThread(
     notes?: string;
   }
 ): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    `INSERT INTO threads (id, peerId, leadName, leadUsername, accountId, accountPhone, accountName, unreadCount, status, lastOutboundAt, followUpSent, followUpStep, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO threads (id, peerId, leadName, leadUsername, accountId, accountPhone, accountName, unreadCount, status, lastOutboundAt, followUpSent, followUpStep, notes, workspace_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        leadName = excluded.leadName,
        leadUsername = excluded.leadUsername,
@@ -1022,23 +1342,32 @@ export function upsertThread(
     t.lastOutboundAt ?? null,
     t.followUpSent ? 1 : 0,
     t.followUpStep ?? 0,
-    t.notes ?? null
+    t.notes ?? null,
+    wsId
   );
   notifyStateChanged();
 }
 
 export function updateThreadStatus(id: string, status: InboxThread['status'], unreadCount = 0): void {
-  db.prepare('UPDATE threads SET status = ?, unreadCount = ? WHERE id = ?').run(status, unreadCount, id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('UPDATE threads SET status = ?, unreadCount = ? WHERE id = ? AND workspace_id = ?').run(
+    status,
+    unreadCount,
+    id,
+    wsId
+  );
   notifyStateChanged();
 }
 
 export function markThreadReadInDb(id: string): void {
-  db.prepare('UPDATE threads SET unreadCount = 0 WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('UPDATE threads SET unreadCount = 0 WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function updateThreadNotes(id: string, notes: string): void {
-  db.prepare('UPDATE threads SET notes = ? WHERE id = ?').run(notes, id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('UPDATE threads SET notes = ? WHERE id = ? AND workspace_id = ?').run(notes, id, wsId);
   notifyStateChanged();
 }
 
@@ -1048,19 +1377,21 @@ export function markThreadOutbound(
   followUpSent?: boolean,
   followUpStep?: number
 ): void {
+  const wsId = getCurrentWorkspaceId();
   if (followUpSent === undefined && followUpStep === undefined) {
-    db.prepare('UPDATE threads SET lastOutboundAt = ? WHERE id = ?').run(isoTime, id);
+    db.prepare('UPDATE threads SET lastOutboundAt = ? WHERE id = ? AND workspace_id = ?').run(isoTime, id, wsId);
   } else {
     db.prepare(
       `UPDATE threads SET lastOutboundAt = ?,
        followUpSent = COALESCE(?, followUpSent),
        followUpStep = COALESCE(?, followUpStep)
-       WHERE id = ?`
+       WHERE id = ? AND workspace_id = ?`
     ).run(
       isoTime,
       followUpSent === undefined ? null : followUpSent ? 1 : 0,
       followUpStep === undefined ? null : followUpStep,
-      id
+      id,
+      wsId
     );
   }
   notifyStateChanged();
@@ -1070,13 +1401,10 @@ export function insertMessage(
   threadId: string,
   msg: { id: string; sender: 'lead' | 'account'; text: string; timestamp: string }
 ): void {
-  db.prepare(`INSERT OR IGNORE INTO messages (id, threadId, sender, text, timestamp) VALUES (?, ?, ?, ?, ?)`).run(
-    msg.id,
-    threadId,
-    msg.sender,
-    msg.text,
-    msg.timestamp
-  );
+  const wsId = getCurrentWorkspaceId();
+  db.prepare(
+    `INSERT OR IGNORE INTO messages (id, threadId, sender, text, timestamp, workspace_id) VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(msg.id, threadId, msg.sender, msg.text, msg.timestamp, wsId);
   notifyStateChanged();
 }
 
@@ -1085,7 +1413,10 @@ export interface StoredTaskRow extends LiveTask {
 }
 
 export function listTasks(includeConfig = false): StoredTaskRow[] {
-  const rows = db.prepare('SELECT * FROM tasks ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM tasks WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     title: String(r.title),
@@ -1101,9 +1432,10 @@ export function listTasks(includeConfig = false): StoredTaskRow[] {
 }
 
 export function upsertTask(t: StoredTaskRow): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    `INSERT INTO tasks (id, title, module, status, progress, total, activeAccountPhone, algorithm, lastEvent, configJson)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO tasks (id, title, module, status, progress, total, activeAccountPhone, algorithm, lastEvent, configJson, workspace_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        status = excluded.status,
        progress = excluded.progress,
@@ -1121,18 +1453,23 @@ export function upsertTask(t: StoredTaskRow): void {
     t.activeAccountPhone,
     t.algorithm ?? null,
     t.lastEvent,
-    t.configJson ?? null
+    t.configJson ?? null,
+    wsId
   );
   notifyStateChanged();
 }
 
 export function deleteTask(id: string): void {
-  db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM tasks WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function listLogs(): SystemEventLog[] {
-  const rows = db.prepare('SELECT * FROM logs ORDER BY rowid DESC LIMIT 100').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM logs WHERE workspace_id = ? ORDER BY rowid DESC LIMIT 100')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     timestamp: String(r.timestamp),
@@ -1144,7 +1481,8 @@ export function listLogs(): SystemEventLog[] {
 }
 
 export function clearAllLogs(): void {
-  db.prepare('DELETE FROM logs').run();
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM logs WHERE workspace_id = ?').run(wsId);
   notifyStateChanged();
 }
 
@@ -1154,6 +1492,7 @@ export function appendLogEntry(
   actionTaken: string,
   severity: SystemEventLog['severity']
 ): SystemEventLog {
+  const wsId = getCurrentWorkspaceId();
   const entry: SystemEventLog = {
     id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     timestamp: new Date().toTimeString().slice(0, 8),
@@ -1162,20 +1501,18 @@ export function appendLogEntry(
     actionTaken,
     severity,
   };
-  db.prepare('INSERT INTO logs (id, timestamp, scenario, accountPhone, actionTaken, severity) VALUES (?, ?, ?, ?, ?, ?)').run(
-    entry.id,
-    entry.timestamp,
-    entry.scenario,
-    entry.accountPhone,
-    entry.actionTaken,
-    entry.severity
-  );
+  db.prepare(
+    'INSERT INTO logs (id, timestamp, scenario, accountPhone, actionTaken, severity, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(entry.id, entry.timestamp, entry.scenario, entry.accountPhone, entry.actionTaken, entry.severity, wsId);
   notifyStateChanged();
   return entry;
 }
 
 export function listBlacklist(): BlacklistRule[] {
-  const rows = db.prepare('SELECT * FROM blacklist ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM blacklist WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: String(r.id),
     type: r.type as BlacklistRule['type'],
@@ -1185,22 +1522,28 @@ export function listBlacklist(): BlacklistRule[] {
 }
 
 export function insertBlacklistRule(rule: BlacklistRule): void {
-  db.prepare('INSERT INTO blacklist (id, type, value, reason) VALUES (?, ?, ?, ?)').run(
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('INSERT INTO blacklist (id, type, value, reason, workspace_id) VALUES (?, ?, ?, ?, ?)').run(
     rule.id,
     rule.type,
     rule.value,
-    rule.reason
+    rule.reason,
+    wsId
   );
   notifyStateChanged();
 }
 
 export function deleteBlacklistRule(id: string): void {
-  db.prepare('DELETE FROM blacklist WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM blacklist WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function exportFullDatabaseSnapshot() {
-  const rawBots = db.prepare('SELECT * FROM bot_tokens ORDER BY rowid DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rawBots = db
+    .prepare('SELECT * FROM bot_tokens WHERE workspace_id = ? ORDER BY rowid DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   const botTokens: StoredBotTokenRow[] = rawBots.map((r) => {
     const tok = unsealSecret(String(r.token));
     return {
@@ -1217,7 +1560,8 @@ export function exportFullDatabaseSnapshot() {
     return full ?? p;
   });
   return {
-    version: 4,
+    version: 5,
+    workspaceId: wsId,
     exportedAt: new Date().toISOString(),
     executionMode: getExecutionMode(),
     schedule: getSchedule(),
@@ -1250,6 +1594,7 @@ export function restoreFullDatabaseSnapshot(snapshot: {
   threads?: InboxThread[];
   dailyStats?: DailyStatEntry[];
 }): void {
+  const wsId = getCurrentWorkspaceId();
   if (snapshot.executionMode) setSetting('executionMode', snapshot.executionMode);
   if (snapshot.schedule) setSetting('schedule', snapshot.schedule);
   if (snapshot.followUpRule) setSetting('followUpRule', snapshot.followUpRule);
@@ -1276,11 +1621,12 @@ export function restoreFullDatabaseSnapshot(snapshot: {
   }
   if (Array.isArray(snapshot.blacklist)) {
     for (const b of snapshot.blacklist) {
-      db.prepare('INSERT OR IGNORE INTO blacklist (id, type, value, reason) VALUES (?, ?, ?, ?)').run(
+      db.prepare('INSERT OR IGNORE INTO blacklist (id, type, value, reason, workspace_id) VALUES (?, ?, ?, ?, ?)').run(
         b.id,
         b.type,
         b.value,
-        b.reason
+        b.reason,
+        wsId
       );
     }
   }
@@ -1295,9 +1641,9 @@ export function restoreFullDatabaseSnapshot(snapshot: {
   if (Array.isArray(snapshot.dailyStats)) {
     for (const st of snapshot.dailyStats) {
       db.prepare(
-        `INSERT INTO daily_stats (date, adds, dms, scrapes, errors) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(date) DO UPDATE SET adds = MAX(adds, excluded.adds), dms = MAX(dms, excluded.dms), scrapes = MAX(scrapes, excluded.scrapes)`
-      ).run(st.date, st.adds, st.dms, st.scrapes, st.errors);
+        `INSERT INTO workspace_daily_stats (workspace_id, date, adds, dms, scrapes, errors) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, date) DO UPDATE SET adds = MAX(adds, excluded.adds), dms = MAX(dms, excluded.dms), scrapes = MAX(scrapes, excluded.scrapes)`
+      ).run(wsId, st.date, st.adds, st.dms, st.scrapes, st.errors);
     }
   }
   notifyStateChanged();
@@ -1307,12 +1653,15 @@ export function restoreFullDatabaseSnapshot(snapshot: {
 // DB-14: Account Folders
 // ==========================================
 export function listAccountFolders(): AccountFolder[] {
+  const wsId = getCurrentWorkspaceId();
   const rows = db
     .prepare(
-      `SELECT f.*, (SELECT COUNT(*) FROM accounts a WHERE COALESCE(a.folder_id, 1) = f.id) AS accountCount
-       FROM account_folders f ORDER BY f.is_system DESC, f.id ASC`
+      `SELECT f.*, (SELECT COUNT(*) FROM accounts a WHERE COALESCE(a.folder_id, 1) = f.id AND a.workspace_id = ?) AS accountCount
+       FROM account_folders f
+       WHERE f.is_system = 1 OR f.workspace_id = ?
+       ORDER BY f.is_system DESC, f.id ASC`
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(wsId, wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: Number(r.id),
     name: String(r.name),
@@ -1324,12 +1673,13 @@ export function listAccountFolders(): AccountFolder[] {
 }
 
 export function createAccountFolder(name: string, color = '#0284c7'): AccountFolder {
+  const wsId = getCurrentWorkspaceId();
   const cleanName = name.trim().slice(0, 48);
   if (!cleanName) throw new Error('اسم المجلد مطلوب.');
   const cleanColor = /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#0284c7';
   const info = db
-    .prepare('INSERT INTO account_folders (name, color, is_system) VALUES (?, ?, 0)')
-    .run(cleanName, cleanColor);
+    .prepare('INSERT INTO account_folders (name, color, is_system, workspace_id) VALUES (?, ?, 0, ?)')
+    .run(cleanName, cleanColor, wsId);
   notifyStateChanged();
   return {
     id: Number(info.lastInsertRowid),
@@ -1341,25 +1691,29 @@ export function createAccountFolder(name: string, color = '#0284c7'): AccountFol
 }
 
 export function deleteAccountFolder(id: number): void {
-  const row = db.prepare('SELECT id, is_system FROM account_folders WHERE id = ?').get(id) as
-    | { id: number; is_system: number }
-    | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const row = db
+    .prepare('SELECT id, is_system FROM account_folders WHERE id = ? AND (is_system = 1 OR workspace_id = ?)')
+    .get(id, wsId) as { id: number; is_system: number } | undefined;
   if (!row) throw new Error('المجلد غير موجود.');
   if (row.is_system === 1) {
     throw new Error('لا يمكن حذف المجلدات الأساسية للنظام.');
   }
-  db.prepare('UPDATE accounts SET folder_id = 1 WHERE folder_id = ?').run(id);
-  db.prepare('DELETE FROM account_folders WHERE id = ?').run(id);
+  db.prepare('UPDATE accounts SET folder_id = 1 WHERE folder_id = ? AND workspace_id = ?').run(id, wsId);
+  db.prepare('DELETE FROM account_folders WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
 export function moveAccountsToFolder(accountIds: string[], folderId: number): number {
-  const folder = db.prepare('SELECT id FROM account_folders WHERE id = ?').get(folderId) as { id: number } | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const folder = db
+    .prepare('SELECT id FROM account_folders WHERE id = ? AND (is_system = 1 OR workspace_id = ?)')
+    .get(folderId, wsId) as { id: number } | undefined;
   if (!folder) throw new Error('المجلد الهدف غير موجود.');
-  const stmt = db.prepare('UPDATE accounts SET folder_id = ? WHERE id = ?');
+  const stmt = db.prepare('UPDATE accounts SET folder_id = ? WHERE id = ? AND workspace_id = ?');
   let changed = 0;
   for (const id of accountIds) {
-    const res = stmt.run(folderId, id);
+    const res = stmt.run(folderId, id, wsId);
     changed += Number(res.changes ?? 0);
   }
   if (changed > 0) notifyStateChanged();
@@ -1370,7 +1724,10 @@ export function moveAccountsToFolder(accountIds: string[], folderId: number): nu
 // DB-15: Device Fingerprints Database
 // ==========================================
 export function listFingerprints(maskHash = true): DeviceFingerprintRecord[] {
-  const rows = db.prepare('SELECT * FROM fingerprints_db ORDER BY id DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM fingerprints_db WHERE workspace_id = ? ORDER BY id DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => {
     const plainHash = r.api_hash ? unsealSecret(String(r.api_hash)) : '';
     return {
@@ -1397,7 +1754,10 @@ export function getFingerprintById(
   id: number,
   includeSecret = false
 ): (DeviceFingerprintRecord & { apiHashPlain?: string }) | null {
-  const r = db.prepare('SELECT * FROM fingerprints_db WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const r = db.prepare('SELECT * FROM fingerprints_db WHERE id = ? AND workspace_id = ?').get(id, wsId) as
+    | Record<string, unknown>
+    | undefined;
   if (!r) return null;
   const plainHash = r.api_hash ? unsealSecret(String(r.api_hash)) : '';
   return {
@@ -1434,13 +1794,14 @@ export function insertFingerprint(fp: {
   timezone: string;
   paramsJson: string;
 }): DeviceFingerprintRecord {
+  const wsId = getCurrentWorkspaceId();
   const sealedHash = fp.apiHash ? sealSecret(fp.apiHash) : null;
   const info = db
     .prepare(
       `INSERT INTO fingerprints_db (
         name, platform, api_id, api_hash, device_model, system_version,
-        app_version, system_lang_code, lang_pack, lang_code, timezone, params_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        app_version, system_lang_code, lang_pack, lang_code, timezone, params_json, workspace_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       fp.name,
@@ -1454,14 +1815,16 @@ export function insertFingerprint(fp: {
       fp.langPack,
       fp.langCode,
       fp.timezone,
-      fp.paramsJson
+      fp.paramsJson,
+      wsId
     );
   notifyStateChanged();
   return getFingerprintById(Number(info.lastInsertRowid), false)!;
 }
 
 export function deleteFingerprint(id: number): void {
-  db.prepare('DELETE FROM fingerprints_db WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM fingerprints_db WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
@@ -1506,9 +1869,10 @@ export function saveSmsProviderApiKey(provider: SmsProviderId, apiKey: string | 
 }
 
 export function listSmsRegistrationTasks(): SmsRegistrationTask[] {
+  const wsId = getCurrentWorkspaceId();
   const rows = db
-    .prepare('SELECT * FROM sms_registration_tasks ORDER BY id DESC LIMIT 50')
-    .all() as Array<Record<string, unknown>>;
+    .prepare('SELECT * FROM sms_registration_tasks WHERE workspace_id = ? ORDER BY id DESC LIMIT 50')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: Number(r.id),
     provider: r.provider as SmsRegistrationTask['provider'],
@@ -1527,7 +1891,8 @@ export function listSmsRegistrationTasks(): SmsRegistrationTask[] {
 }
 
 export function getSmsRegistrationTaskRaw(id: number): (SmsRegistrationTask & { rawPassword2fa?: string }) | null {
-  const r = db.prepare('SELECT * FROM sms_registration_tasks WHERE id = ?').get(id) as
+  const wsId = getCurrentWorkspaceId();
+  const r = db.prepare('SELECT * FROM sms_registration_tasks WHERE id = ? AND workspace_id = ?').get(id, wsId) as
     | Record<string, unknown>
     | undefined;
   if (!r) return null;
@@ -1561,13 +1926,14 @@ export function insertSmsRegistrationTask(task: {
   fingerprintId: number | null;
   cost: number;
 }): number {
+  const wsId = getCurrentWorkspaceId();
   const sealed2fa = task.password2fa?.trim() ? sealSecret(task.password2fa.trim()) : null;
   const info = db
     .prepare(
       `INSERT INTO sms_registration_tasks (
         provider, country, operator, phone_number, activation_id, status,
-        password_2fa, fingerprint_id, cost
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        password_2fa, fingerprint_id, cost, workspace_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       task.provider,
@@ -1578,7 +1944,8 @@ export function insertSmsRegistrationTask(task: {
       task.status,
       sealed2fa,
       task.fingerprintId,
-      task.cost
+      task.cost,
+      wsId
     );
   notifyStateChanged();
   return Number(info.lastInsertRowid);
@@ -1592,17 +1959,19 @@ export function updateSmsRegistrationTask(
     errorMessage?: string | null;
   }
 ): void {
-  const current = db.prepare('SELECT status, account_id, error_message FROM sms_registration_tasks WHERE id = ?').get(id) as
-    | { status: string; account_id: string | null; error_message: string | null }
-    | undefined;
+  const wsId = getCurrentWorkspaceId();
+  const current = db
+    .prepare('SELECT status, account_id, error_message FROM sms_registration_tasks WHERE id = ? AND workspace_id = ?')
+    .get(id, wsId) as { status: string; account_id: string | null; error_message: string | null } | undefined;
   if (!current) return;
   db.prepare(
-    'UPDATE sms_registration_tasks SET status = ?, account_id = ?, error_message = ? WHERE id = ?'
+    'UPDATE sms_registration_tasks SET status = ?, account_id = ?, error_message = ? WHERE id = ? AND workspace_id = ?'
   ).run(
     patch.status ?? current.status,
     patch.accountId !== undefined ? patch.accountId : current.account_id,
     patch.errorMessage !== undefined ? patch.errorMessage : current.error_message,
-    id
+    id,
+    wsId
   );
   notifyStateChanged();
 }
@@ -1611,9 +1980,10 @@ export function updateSmsRegistrationTask(
 // DB-18: Account Contacts
 // ==========================================
 export function listAccountContacts(accountId: string): AccountContactEntry[] {
+  const wsId = getCurrentWorkspaceId();
   const rows = db
-    .prepare('SELECT * FROM account_contacts WHERE account_id = ? ORDER BY id DESC')
-    .all(accountId) as Array<Record<string, unknown>>;
+    .prepare('SELECT * FROM account_contacts WHERE account_id = ? AND workspace_id = ? ORDER BY id DESC')
+    .all(accountId, wsId) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     id: Number(r.id),
     accountId: String(r.account_id),
@@ -1629,9 +1999,10 @@ export function upsertAccountContacts(
   accountId: string,
   contacts: Array<{ phone: string; firstName: string; lastName: string; isMutual?: boolean }>
 ): number {
+  const wsId = getCurrentWorkspaceId();
   const stmt = db.prepare(
-    `INSERT INTO account_contacts (account_id, phone, first_name, last_name, is_mutual)
-     VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO account_contacts (account_id, phone, first_name, last_name, is_mutual, workspace_id)
+     VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(account_id, phone) DO UPDATE SET
        first_name = excluded.first_name,
        last_name = excluded.last_name,
@@ -1639,7 +2010,7 @@ export function upsertAccountContacts(
   );
   let count = 0;
   for (const c of contacts) {
-    stmt.run(accountId, c.phone, c.firstName, c.lastName, c.isMutual ? 1 : 0);
+    stmt.run(accountId, c.phone, c.firstName, c.lastName, c.isMutual ? 1 : 0, wsId);
     count += 1;
   }
   notifyStateChanged();
@@ -1647,7 +2018,8 @@ export function upsertAccountContacts(
 }
 
 export function deleteAccountContact(id: number): void {
-  db.prepare('DELETE FROM account_contacts WHERE id = ?').run(id);
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM account_contacts WHERE id = ? AND workspace_id = ?').run(id, wsId);
   notifyStateChanged();
 }
 
@@ -1682,14 +2054,18 @@ function mapWarmingPlanRow(r: Record<string, unknown>): WarmingPlanProgress {
 }
 
 export function listWarmingPlans(): WarmingPlanProgress[] {
-  const rows = db.prepare('SELECT * FROM warming_plan_progress ORDER BY id DESC').all() as Array<Record<string, unknown>>;
+  const wsId = getCurrentWorkspaceId();
+  const rows = db
+    .prepare('SELECT * FROM warming_plan_progress WHERE workspace_id = ? ORDER BY id DESC')
+    .all(wsId) as Array<Record<string, unknown>>;
   return rows.map(mapWarmingPlanRow);
 }
 
 export function getWarmingPlanByAccount(accountId: string): WarmingPlanProgress | null {
+  const wsId = getCurrentWorkspaceId();
   const row = db
-    .prepare('SELECT * FROM warming_plan_progress WHERE account_id = ?')
-    .get(String(accountId)) as Record<string, unknown> | undefined;
+    .prepare('SELECT * FROM warming_plan_progress WHERE account_id = ? AND workspace_id = ?')
+    .get(String(accountId), wsId) as Record<string, unknown> | undefined;
   return row ? mapWarmingPlanRow(row) : null;
 }
 
@@ -1698,6 +2074,7 @@ export function upsertWarmingPlan(
   planType: WarmingPlanType,
   patch?: { currentDay?: number; lastExecutedAt?: string | null; isCompleted?: boolean }
 ): WarmingPlanProgress {
+  const wsId = getCurrentWorkspaceId();
   const existing = getWarmingPlanByAccount(accountId);
   const totalDays = getWarmingPlanTotalDays(planType);
   const matrix =
@@ -1721,8 +2098,8 @@ export function upsertWarmingPlan(
 
   db.prepare(
     `INSERT INTO warming_plan_progress (
-      account_id, plan_type, current_day, total_days, daily_matrix_json, last_executed_at, is_completed
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      account_id, plan_type, current_day, total_days, daily_matrix_json, last_executed_at, is_completed, workspace_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(account_id) DO UPDATE SET
       plan_type = excluded.plan_type,
       current_day = excluded.current_day,
@@ -1737,41 +2114,76 @@ export function upsertWarmingPlan(
     totalDays,
     JSON.stringify(matrix),
     lastExecutedAt,
-    isCompleted ? 1 : 0
+    isCompleted ? 1 : 0,
+    wsId
   );
   notifyStateChanged();
   return getWarmingPlanByAccount(accountId)!;
 }
 
 export function deleteWarmingPlan(accountId: string): void {
-  db.prepare('DELETE FROM warming_plan_progress WHERE account_id = ?').run(String(accountId));
+  const wsId = getCurrentWorkspaceId();
+  db.prepare('DELETE FROM warming_plan_progress WHERE account_id = ? AND workspace_id = ?').run(String(accountId), wsId);
   notifyStateChanged();
 }
 
 export function incrementAccountJoinCount(accountId: string, amount = 1): void {
+  const wsId = getCurrentWorkspaceId();
   db.prepare(
-    'UPDATE accounts SET total_joins_count = COALESCE(total_joins_count, 0) + ? WHERE id = ?'
-  ).run(amount, String(accountId));
+    'UPDATE accounts SET total_joins_count = COALESCE(total_joins_count, 0) + ? WHERE id = ? AND workspace_id = ?'
+  ).run(amount, String(accountId), wsId);
   notifyStateChanged();
 }
 
-export function getFullClientState() {
+export function getFullClientState(operatorContext?: OperatorContextSummary) {
+  const storedCtx = operatorContext ?? getCurrentOperatorContext();
+  const wsId = getCurrentWorkspaceId(storedCtx?.activeWorkspaceId);
+  const effectiveCtx = storedCtx ?? platformRepo.resolveOperatorContext({ requestedWorkspaceId: wsId });
+  const canSeePhones = hasSensitivePermission(effectiveCtx, 'view_phones');
+
+  const rawAccounts = listAccounts(false);
+  const scopedAccounts = rawAccounts
+    .filter((acc) => canAccessAccountScope(effectiveCtx, acc.id, acc.folderId))
+    .map((acc) => ({
+      ...acc,
+      phone: maskSensitivePhone(acc.phone, canSeePhones),
+    }));
+
+  const rawLeads = listLeads().map((l) => ({
+    ...l,
+    phone: l.phone ? maskSensitivePhone(l.phone, canSeePhones) : undefined,
+  }));
+
+  const rawThreads = listThreads().map((t) => ({
+    ...t,
+    accountPhone: maskSensitivePhone(t.accountPhone, canSeePhones),
+  }));
+
   return {
+    currentWorkspaceId: wsId,
+    workspaces: platformRepo.listWorkspaces(true),
+    operatorContext: effectiveCtx,
     executionMode: getExecutionMode(),
     killSwitchTriggered: getKillSwitch(),
     schedule: getSchedule(),
     followUpRule: getFollowUpRule(),
     autoResponderRule: getAutoResponderRule(),
     autoWarmerConfig: getAutoWarmerConfig(),
-    accounts: listAccounts(false),
+    accounts: scopedAccounts,
     accountFolders: listAccountFolders(),
+    accountPools: accountsRepo.listPools(wsId),
+    accountRoleMatrix: accountsRepo.getRoleMatrix(wsId),
+    accountSavedViews: accountsRepo.listSavedViews(wsId),
+    accountSecurityAlerts: accountsRepo.listSecurityAlerts(wsId),
+    accountProfileTemplates: accountsRepo.listProfileTemplates(wsId),
+    accountsModuleSettings: accountsRepo.getAccountsModuleSettings(wsId),
     fingerprints: listFingerprints(true),
     warmingPlans: listWarmingPlans(),
     apiKeys: listApiKeys(true),
     botTokens: listBotTokens(),
     proxies: listProxies(),
-    leads: listLeads(),
-    threads: listThreads(),
+    leads: rawLeads,
+    threads: rawThreads,
     tasks: listTasks(),
     logs: listLogs(),
     blacklist: listBlacklist(),

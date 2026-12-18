@@ -3,6 +3,7 @@ import { Api, TelegramClient } from 'telegram';
 import { computeCheck, computeDigest } from 'telegram/Password';
 import { StringSession } from 'telegram/sessions';
 import {
+  accountsRepo,
   appendLogEntry,
   getAccountById,
   getApiKeyById,
@@ -34,7 +35,11 @@ import {
   parseSpamBotReply,
   parseTelegramInviteHash,
 } from '../src/engine/omniLogic';
-import { extractPhoneCountryCode } from '../src/engine/accountVaultLogic';
+import {
+  computeAccountHealthAndRisk,
+  evaluateFloodWaitOutcome,
+  extractPhoneCountryCode,
+} from '../src/engine/accountVaultLogic';
 import {
   filterScrapedLeads,
   getWarmingDaySpec,
@@ -104,7 +109,7 @@ function buildProxyOption(proxyId: string | null) {
   throw new Error('بروتوكول MTProto في تيليغرام يدعم SOCKS5 أو MTProto فقط — استخدم بروكسي SOCKS5 أو MTProto.');
 }
 
-function createClient(
+export function createClient(
   sessionString: string,
   apiId: number,
   apiHash: string,
@@ -122,33 +127,81 @@ function createClient(
   });
 }
 
-function mapTelegramErrorToAccountState(account: StoredAccountRow, err: unknown): string {
+export function mapTelegramErrorToAccountState(account: StoredAccountRow, err: unknown): string {
   const e = err as { errorMessage?: string; message?: string; seconds?: number };
   const code = e?.errorMessage || e?.message || 'UNKNOWN_ERROR';
 
   if (code.includes('FLOOD_WAIT') || typeof e?.seconds === 'number') {
     const waitSec = e?.seconds || 60;
+    const modSettings = accountsRepo.getAccountsModuleSettings();
+    const outcome = evaluateFloodWaitOutcome({
+      waitSeconds: waitSec,
+      previousEvents24h: account.floodWaitEvents24h ?? 0,
+      lastFloodAtIso: account.floodWaitLastAt,
+      exitThresholdHours: modSettings.floodWaitExitThresholdHours,
+      pauseCount24h: modSettings.floodWaitPauseCount24h,
+    });
+    const nextHealth = computeAccountHealthAndRisk({
+      sessionAgeDays: account.sessionAgeDays,
+      has2FA: account.has2FA,
+      hasAvatar: account.hasAvatar,
+      hasBio: account.hasBio,
+      warmingHours: account.warmingHours,
+      state: outcome.nextState,
+      proxyId: account.proxyId,
+      residentialProxyMode: account.residentialProxyMode,
+      unknownSessionsCount: account.unknownSessionsCount,
+      floodWaitEvents24h: outcome.events24h,
+    });
     upsertAccount({
       ...account,
-      state: 'FloodWait',
+      state: outcome.nextState,
       floodWaitSeconds: waitSec,
-      spamBotSummary: `رصد FloodWaitError لمدة ${waitSec} ثانية`,
+      floodWaitEvents24h: outcome.events24h,
+      floodWaitLastAt: new Date().toISOString(),
+      stopsCount: (account.stopsCount ?? 0) + (outcome.shouldExitOperation ? 1 : 0),
+      healthScore: nextHealth.healthScore,
+      riskScore: nextHealth.riskScore,
+      trustScore: nextHealth.healthScore,
+      spamBotSummary: outcome.reasonAr,
       lastCheckedAt: new Date().toISOString(),
     });
+    if (outcome.shouldPauseAccount) {
+      accountsRepo.createSecurityAlert({
+        accountId: account.id,
+        accountPhone: account.phone,
+        alertType: 'flood_paused',
+        severity: 'warning',
+        title: 'إيقاف الحساب لتكرار FloodWait',
+        details: outcome.reasonAr,
+      });
+    }
     incrementDailyStat('errors', 1);
-    appendLogEntry('FloodWaitError', account.phone, `انتظار إجباري ${waitSec} ثانية من خوادم تيليغرام`, 'warning');
-    return `تقييد مؤقت من تيليغرام (FloodWait): يرجى الانتظار ${waitSec} ثانية.`;
+    appendLogEntry('FloodWaitError', account.phone, outcome.reasonAr, outcome.shouldPauseAccount ? 'critical' : 'warning');
+    return outcome.reasonAr;
   }
 
   if (code.includes('PEER_FLOOD')) {
     const until = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
+    const nextTrust = Math.max(10, account.trustScore - 25);
     upsertAccount({
       ...account,
       state: 'Quarantined',
       quarantineUntilIso: until,
-      trustScore: Math.max(10, account.trustScore - 25),
+      trustScore: nextTrust,
+      healthScore: nextTrust,
+      riskScore: 100 - nextTrust,
+      stopsCount: (account.stopsCount ?? 0) + 1,
       spamBotSummary: 'PeerFloodError — تم عزل الحساب تلقائياً في الحجر الصحي 72 ساعة',
       lastCheckedAt: new Date().toISOString(),
+    });
+    accountsRepo.createSecurityAlert({
+      accountId: account.id,
+      accountPhone: account.phone,
+      alertType: 'temp_spam_lock',
+      severity: 'critical',
+      title: 'حجر تلقائي بسبب PeerFlood',
+      details: 'تم نقل الحساب إلى الحجر الصحي 72 ساعة إثر رصد تقييد رسائل مزعجة.',
     });
     incrementDailyStat('errors', 1);
     appendLogEntry('PeerFloodError', account.phone, 'تقييد سبام من تيليغرام — عزل تلقائي 72 ساعة', 'critical');
@@ -159,18 +212,35 @@ function mapTelegramErrorToAccountState(account: StoredAccountRow, err: unknown)
     upsertAccount({
       ...account,
       state: 'Session Revoked',
+      healthScore: 10,
+      riskScore: 90,
+      trustScore: 10,
+      stopsCount: (account.stopsCount ?? 0) + 1,
       spamBotSummary: 'تم إلغاء الجلسة من جهاز آخر',
       lastCheckedAt: new Date().toISOString(),
+    });
+    accountsRepo.createSecurityAlert({
+      accountId: account.id,
+      accountPhone: account.phone,
+      alertType: 'session_dropped',
+      severity: 'critical',
+      title: 'سقوط جلسة الحساب (Session Revoked)',
+      details: `انتهت صلاحية الجلسة أو تم إلغاؤها من جهاز آخر (${code}).`,
     });
     incrementDailyStat('errors', 1);
     return 'انتهت صلاحية الجلسة أو تم إلغاؤها (Session Revoked).';
   }
 
   if (code.includes('PHONE_NUMBER_BANNED')) {
+    const modSettings = accountsRepo.getAccountsModuleSettings();
     upsertAccount({
       ...account,
       state: 'Banned',
       trustScore: 0,
+      healthScore: 0,
+      riskScore: 100,
+      isDisabled: modSettings.autoDisableOnBan ? true : account.isDisabled,
+      folderId: 4,
       spamBotSummary: 'رقم الهاتف محظور في تيليغرام',
       lastCheckedAt: new Date().toISOString(),
     });
@@ -453,7 +523,7 @@ export function exportAccountSessionBundle(accountId: string) {
   };
 }
 
-async function withAccountClient<T>(
+export async function withAccountClient<T>(
   accountId: string,
   fn: (client: TelegramClient, account: StoredAccountRow) => Promise<T>
 ): Promise<T> {

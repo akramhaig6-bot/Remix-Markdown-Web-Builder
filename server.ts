@@ -50,7 +50,9 @@ import {
   listThreads,
   listWarmingPlans,
   moveAccountsToFolder,
+  platformRepo,
   restoreFullDatabaseSnapshot,
+  runWithWorkspaceScope,
   saveExtendedSystemSettings,
   saveSmsProviderApiKey,
   setSetting,
@@ -64,6 +66,18 @@ import {
   upsertTask,
   upsertWarmingPlan,
 } from './server/db';
+import {
+  createPlatformRouter,
+  enforceSensitivePermission,
+  type PlatformRequest,
+} from './server/routes/platformRoutes';
+import { createAccountsHubRouter } from './server/routes/accountsRoutes';
+import {
+  auditUnknownSessionsAcrossAccounts,
+  runUnifiedAccountsChecker,
+  verifyPreLoginProxyGate,
+} from './server/telegramAccountsService';
+import { accountsRepo } from './server/db';
 import {
   setBackgroundHooks,
   startCampaignRunner,
@@ -137,6 +151,7 @@ import {
 } from './src/engine/omniLogic';
 import {
   parseContactsImportText,
+  pickBestGeoMatchedProxy,
   sanitizeFingerprintPayload,
   type SmsProviderId,
 } from './src/engine/accountVaultLogic';
@@ -178,7 +193,40 @@ app.use((_req, res, next) => {
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   next();
 });
+app.use('/api/accounts-hub/import-archive', express.json({ limit: '55mb' }));
+app.use('/api/accounts-hub/backup/encrypted-restore', express.json({ limit: '55mb' }));
 app.use(express.json({ limit: '5mb' }));
+
+app.use('/api', (req, res, next) => {
+  const rawAuth = req.header('Authorization') || '';
+  const bearerToken = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : undefined;
+  const requestedWorkspaceId =
+    req.header('X-Workspace-Id') ||
+    (typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined) ||
+    'ws-default';
+  const ctx = platformRepo.resolveOperatorContext({ bearerToken, requestedWorkspaceId });
+  (req as PlatformRequest).operatorContext = ctx;
+  (req as PlatformRequest).bearerToken = bearerToken;
+
+  const isPublicAuthRoute =
+    req.path === '/health' ||
+    req.path === '/events' ||
+    req.path === '/platform/auth/me' ||
+    req.path === '/platform/auth/login' ||
+    req.path === '/platform/invitations/accept';
+
+  if (!isPublicAuthRoute && ctx.authRequired && !ctx.authenticated) {
+    return res.status(401).json({
+      error: 'بوابة الدخول مفعّلة؛ يرجى تسجيل الدخول أولاً.',
+      authRequired: true,
+    });
+  }
+
+  return runWithWorkspaceScope(ctx.activeWorkspaceId, () => next(), ctx);
+});
+
+app.use('/api/platform', createPlatformRouter());
+app.use('/api/accounts-hub', createAccountsHubRouter());
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -232,54 +280,60 @@ setBackgroundHooks({
   },
 });
 
-// Real server-side FloodWait countdown, 72h Quarantine auto-release, & UTC midnight counter reset
+// Real server-side FloodWait countdown, 72h Quarantine auto-release, & UTC midnight counter reset (multi-workspace)
 setInterval(() => {
   const nowMs = Date.now();
   const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
-  const lastReset = getSetting<string>('lastDailyResetDate', '');
-  const needsDailyReset = lastReset !== todayUtc;
-  if (needsDailyReset) {
-    setSetting('lastDailyResetDate', todayUtc);
-  }
+  const activeWorkspaces = platformRepo.listWorkspaces(false);
 
-  const accounts = listAccounts(false);
-  for (const acc of accounts) {
-    if (needsDailyReset && (acc.dailyAddsUsed > 0 || acc.dailyDmsUsed > 0)) {
-      upsertAccount({
-        ...acc,
-        dailyAddsUsed: 0,
-        dailyDmsUsed: 0,
-      });
-      continue;
-    }
+  for (const ws of activeWorkspaces) {
+    runWithWorkspaceScope(ws.id, () => {
+      const lastReset = getSetting<string>('lastDailyResetDate', '');
+      const needsDailyReset = lastReset !== todayUtc;
+      if (needsDailyReset) {
+        setSetting('lastDailyResetDate', todayUtc);
+      }
 
-    if (acc.state === 'FloodWait' && acc.floodWaitSeconds > 0) {
-      const next = acc.floodWaitSeconds - 1;
-      upsertAccount({
-        ...acc,
-        floodWaitSeconds: Math.max(0, next),
-        state: next <= 0 ? 'Active' : 'FloodWait',
-        spamBotSummary: next <= 0 ? 'انتهى مؤقت FloodWait وعاد الحساب للخدمة' : acc.spamBotSummary,
-      });
-    } else if (shouldAutoReleaseQuarantine(acc, nowMs)) {
-      const nextTrust = calculateTrustScore({
-        sessionAgeDays: acc.sessionAgeDays,
-        has2FA: acc.has2FA,
-        hasAvatar: acc.hasAvatar,
-        hasBio: acc.hasBio,
-        warmingHours: acc.warmingHours,
-        state: 'Warming',
-      });
-      upsertAccount({
-        ...acc,
-        state: 'Warming',
-        quarantineUntilIso: null,
-        trustScore: nextTrust,
-        spamBotSummary: 'انتهت مدة الحجر الصحي (72 ساعة) ونُقل تلقائياً لمرحلة التسخين',
-        lastCheckedAt: new Date(nowMs).toISOString(),
-      });
-      appendLogEntry('System', acc.phone, 'فك الحجر الصحي تلقائياً بعد انتهاء مدة الحجر', 'success');
-    }
+      const accounts = listAccounts(false);
+      for (const acc of accounts) {
+        if (needsDailyReset && (acc.dailyAddsUsed > 0 || acc.dailyDmsUsed > 0)) {
+          upsertAccount({
+            ...acc,
+            dailyAddsUsed: 0,
+            dailyDmsUsed: 0,
+          });
+          continue;
+        }
+
+        if (acc.state === 'FloodWait' && acc.floodWaitSeconds > 0) {
+          const next = acc.floodWaitSeconds - 1;
+          upsertAccount({
+            ...acc,
+            floodWaitSeconds: Math.max(0, next),
+            state: next <= 0 ? 'Active' : 'FloodWait',
+            spamBotSummary: next <= 0 ? 'انتهى مؤقت FloodWait وعاد الحساب للخدمة' : acc.spamBotSummary,
+          });
+        } else if (shouldAutoReleaseQuarantine(acc, nowMs)) {
+          const nextTrust = calculateTrustScore({
+            sessionAgeDays: acc.sessionAgeDays,
+            has2FA: acc.has2FA,
+            hasAvatar: acc.hasAvatar,
+            hasBio: acc.hasBio,
+            warmingHours: acc.warmingHours,
+            state: 'Warming',
+          });
+          upsertAccount({
+            ...acc,
+            state: 'Warming',
+            quarantineUntilIso: null,
+            trustScore: nextTrust,
+            spamBotSummary: 'انتهت مدة الحجر الصحي (72 ساعة) ونُقل تلقائياً لمرحلة التسخين',
+            lastCheckedAt: new Date(nowMs).toISOString(),
+          });
+          appendLogEntry('System', acc.phone, 'فك الحجر الصحي تلقائياً بعد انتهاء مدة الحجر', 'success');
+        }
+      }
+    });
   }
 }, 1000);
 
@@ -978,6 +1032,7 @@ app.post('/api/proxies/pool-check', async (req, res) => {
 });
 
 app.post('/api/proxies/export-uniques', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'bulk_export', 'proxies', 'unique-export')) return;
   const { lines } = (req.body || {}) as { lines?: string[] };
   if (!Array.isArray(lines) || lines.length === 0) {
     return res.status(400).json({ error: 'لا توجد بروكسيات فريدة صالحة للتصدير.' });
@@ -998,6 +1053,7 @@ app.post('/api/proxies/export-uniques', (req, res) => {
 // API Keys & Telegram Bot Tokens
 // ==========================================
 app.post('/api/api-keys', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'manage_api_keys', 'api_key', 'new')) return;
   const { apiId, apiHash, appTitle, boundProxyId } = req.body as {
     apiId?: string;
     apiHash?: string;
@@ -1019,6 +1075,7 @@ app.post('/api/api-keys', (req, res) => {
 });
 
 app.delete('/api/api-keys/:id', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'manage_api_keys', 'api_key', req.params.id)) return;
   deleteApiKey(req.params.id);
   res.json({ state: getFullClientState() });
 });
@@ -1105,23 +1162,47 @@ const smsPendingLogins = new Map<number, string>();
 
 app.post('/api/accounts/login/start', async (req, res) => {
   try {
-    const { phone, displayName, apiKeyId, proxyId, fingerprintSeed, fingerprintId } = req.body as {
+    const {
+      phone,
+      displayName,
+      apiKeyId,
+      proxyId,
+      autoAssignProxy,
+      fingerprintSeed,
+      fingerprintId,
+      residentialProxyMode,
+      enforceProxyGate,
+    } = req.body as {
       phone?: string;
       displayName?: string;
       apiKeyId?: string;
       proxyId?: string | null;
+      autoAssignProxy?: boolean;
       fingerprintSeed?: number;
       fingerprintId?: number | null;
+      residentialProxyMode?: boolean;
+      enforceProxyGate?: boolean;
     };
     if (!phone?.trim() || (!apiKeyId && !fingerprintId)) {
       return res.status(400).json({ error: 'رقم الهاتف ومفتاح API (أو بصمة مرتبطة بـ API) مطلوبان لبدء الاتصال.' });
+    }
+    let effectiveProxyId = proxyId || null;
+    if (!effectiveProxyId && autoAssignProxy && !residentialProxyMode) {
+      const counts: Record<string, number> = {};
+      for (const a of listAccounts(false)) {
+        if (a.proxyId) counts[a.proxyId] = (counts[a.proxyId] ?? 0) + 1;
+      }
+      effectiveProxyId = pickBestGeoMatchedProxy(phone, listProxies(), counts)?.id ?? null;
+    }
+    if (enforceProxyGate) {
+      await verifyPreLoginProxyGate(effectiveProxyId, Boolean(residentialProxyMode));
     }
     const fp = generateRandomDeviceFingerprint(fingerprintSeed ?? 0);
     const result = await startRealPhoneLogin({
       phone,
       displayName: displayName || phone,
       apiKeyId: apiKeyId || '',
-      proxyId: proxyId || null,
+      proxyId: effectiveProxyId,
       fingerprint: fp,
       fingerprintId: fingerprintId ? Number(fingerprintId) : null,
     });
@@ -1148,21 +1229,30 @@ app.post('/api/accounts/login/complete', async (req, res) => {
 
 app.post('/api/accounts/import-session', async (req, res) => {
   try {
-    const { sessionString, apiKeyId, proxyId, format, fingerprintId } = req.body as {
+    const { sessionString, apiKeyId, proxyId, autoAssignProxy, format, fingerprintId } = req.body as {
       sessionString?: string;
       apiKeyId?: string;
       proxyId?: string | null;
+      autoAssignProxy?: boolean;
       format?: SessionFormat;
       fingerprintId?: number | null;
     };
     if (!sessionString?.trim() || (!apiKeyId && !fingerprintId)) {
       return res.status(400).json({ error: 'يرجى لصق نص الجلسة الصالح واختيار مفتاح API.' });
     }
+    let effectiveProxyId = proxyId || null;
+    if (!effectiveProxyId && autoAssignProxy) {
+      const counts: Record<string, number> = {};
+      for (const a of listAccounts(false)) {
+        if (a.proxyId) counts[a.proxyId] = (counts[a.proxyId] ?? 0) + 1;
+      }
+      effectiveProxyId = pickBestGeoMatchedProxy('', listProxies(), counts)?.id ?? null;
+    }
     const fp = generateRandomDeviceFingerprint(Date.now());
     const account = await importRealSessionString({
       sessionString,
       apiKeyId: apiKeyId || '',
-      proxyId: proxyId || null,
+      proxyId: effectiveProxyId,
       format: format || 'StringSession',
       fingerprint: fp,
       fingerprintId: fingerprintId ? Number(fingerprintId) : null,
@@ -1174,6 +1264,7 @@ app.post('/api/accounts/import-session', async (req, res) => {
 });
 
 app.get('/api/accounts/:id/export-session', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'export_sessions', 'account', req.params.id)) return;
   try {
     res.json(exportAccountSessionBundle(req.params.id));
   } catch (err) {
@@ -1522,6 +1613,7 @@ app.post('/api/accounts/bulk-action', async (req, res) => {
     const cleanIds = accountIds.slice(0, 50).map((id) => String(id));
 
     if (action === 'delete') {
+      if (!enforceSensitivePermission(req, res, 'delete_accounts', 'account', cleanIds.join(','))) return;
       for (const id of cleanIds) {
         deleteAccount(id);
       }
@@ -1844,6 +1936,7 @@ app.post('/api/sms/register/:id/cancel', async (req, res) => {
 });
 
 app.delete('/api/accounts/:id', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'delete_accounts', 'account', req.params.id)) return;
   deleteAccount(req.params.id);
   res.json({ state: getFullClientState() });
 });
@@ -2447,11 +2540,13 @@ app.delete('/api/blacklist/:id', (req, res) => {
   res.json({ state: getFullClientState() });
 });
 
-app.get('/api/backup/export-raw', (_req, res) => {
+app.get('/api/backup/export-raw', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'bulk_export', 'backup', 'raw-export')) return;
   res.json(exportFullDatabaseSnapshot());
 });
 
 app.post('/api/backup/restore', (req, res) => {
+  if (!enforceSensitivePermission(req, res, 'transfer_ownership', 'backup', 'restore')) return;
   try {
     const snapshot = req.body;
     if (!snapshot || typeof snapshot !== 'object') {
@@ -2613,6 +2708,36 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT) || 3000;
   startCampaignRunner();
+
+  // Periodic scheduler checking account health & unknown sessions per workspace interval settings
+  setInterval(() => {
+    const workspaces = platformRepo.listWorkspaces(false);
+    const nowMs = Date.now();
+    for (const ws of workspaces) {
+      runWithWorkspaceScope(ws.id, () => {
+        const connected = listAccounts(false).filter((a) => a.hasConnectedSession && !a.isArchived);
+        if (connected.length === 0) return;
+
+        const modSettings = accountsRepo.getAccountsModuleSettings(ws.id);
+        const meta = accountsRepo.getScheduledCheckMeta(ws.id);
+
+        const checkDueMs = Math.max(5, modSettings.autoCheckIntervalMinutes) * 60_000;
+        const lastCheckMs = meta.lastScheduledCheckAt ? Date.parse(meta.lastScheduledCheckAt) : 0;
+        if (!lastCheckMs || nowMs - lastCheckMs >= checkDueMs) {
+          accountsRepo.setScheduledCheckMeta({ lastScheduledCheckAt: new Date(nowMs).toISOString() }, ws.id);
+          void runUnifiedAccountsChecker({ scope: 'all_active', include2fa: true, includePremium: true }).catch(() => {});
+        }
+
+        const auditDueMs = Math.max(1, modSettings.autoAuditUnknownSessionsHours) * 3600_000;
+        const lastAuditMs = meta.lastScheduledAuditAt ? Date.parse(meta.lastScheduledAuditAt) : 0;
+        if (!lastAuditMs || nowMs - lastAuditMs >= auditDueMs) {
+          accountsRepo.setScheduledCheckMeta({ lastScheduledAuditAt: new Date(nowMs).toISOString() }, ws.id);
+          void auditUnknownSessionsAcrossAccounts(connected.map((a) => a.id)).catch(() => {});
+        }
+      });
+    }
+  }, 15 * 60 * 1000);
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
