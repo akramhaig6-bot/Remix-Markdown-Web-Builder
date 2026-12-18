@@ -1,0 +1,2113 @@
+import crypto from 'crypto';
+import { Api, TelegramClient } from 'telegram';
+import { computeCheck, computeDigest } from 'telegram/Password';
+import { StringSession } from 'telegram/sessions';
+import {
+  appendLogEntry,
+  getAccountById,
+  getApiKeyById,
+  getAutoWarmerConfig,
+  getBotTokenById,
+  getFingerprintById,
+  getProxyById,
+  getWarmingPlanByAccount,
+  incrementAccountJoinCount,
+  incrementDailyStat,
+  insertBotToken,
+  insertMessage,
+  listAccountContacts,
+  listAccounts,
+  listBotTokens,
+  listLeads,
+  markThreadOutbound,
+  markThreadReadInDb,
+  upsertAccount,
+  upsertAccountContacts,
+  upsertLeads,
+  upsertThread,
+  upsertWarmingPlan,
+  type StoredAccountRow,
+} from './db';
+import {
+  calculateTrustScore,
+  convertSessionInputToGramJs,
+  parseSpamBotReply,
+  parseTelegramInviteHash,
+} from '../src/engine/omniLogic';
+import { extractPhoneCountryCode } from '../src/engine/accountVaultLogic';
+import {
+  filterScrapedLeads,
+  getWarmingDaySpec,
+  isWarmingPlanDueForDay,
+} from '../src/engine/warmingAndScraperLogic';
+import type {
+  AudienceLead,
+  BatchJoinTargetResult,
+  DeviceFingerprint,
+  ExtractionMode,
+  ScrapeExtractOptions,
+  SessionFormat,
+} from '../src/types/omni';
+
+interface PendingLoginSession {
+  client: TelegramClient;
+  phone: string;
+  phoneCodeHash: string;
+  apiId: number;
+  apiHash: string;
+  apiKeyId: string;
+  proxyId: string | null;
+  displayName: string;
+  fingerprint: DeviceFingerprint;
+  createdAt: number;
+}
+
+const pendingLogins = new Map<string, PendingLoginSession>();
+
+setInterval(() => {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [token, sess] of pendingLogins.entries()) {
+    if (sess.createdAt < cutoff) {
+      sess.client.disconnect().catch(() => {});
+      pendingLogins.delete(token);
+    }
+  }
+}, 60 * 1000);
+
+function buildProxyOption(proxyId: string | null) {
+  if (!proxyId) return undefined;
+  const p = getProxyById(proxyId);
+  if (!p) return undefined;
+  if (p.status === 'dead') {
+    throw new Error(`البروكسي المربوط (${p.host}:${p.port}) ساقط حالياً — استبدله أو أعد الفحص أولاً.`);
+  }
+  if (p.protocol === 'SOCKS5') {
+    return {
+      ip: p.host,
+      port: p.port,
+      socksType: 5 as const,
+      username: p.username,
+      password: p.password,
+    };
+  }
+  if (p.protocol === 'MTProto') {
+    if (!p.secret) {
+      throw new Error(`بروكسي MTProto (${p.host}:${p.port}) يتطلب مفتاح Secret للاتصال.`);
+    }
+    return {
+      ip: p.host,
+      port: p.port,
+      MTProxy: true as const,
+      secret: p.secret,
+    };
+  }
+  throw new Error('بروتوكول MTProto في تيليغرام يدعم SOCKS5 أو MTProto فقط — استخدم بروكسي SOCKS5 أو MTProto.');
+}
+
+function createClient(
+  sessionString: string,
+  apiId: number,
+  apiHash: string,
+  fp: DeviceFingerprint,
+  proxyId: string | null
+): TelegramClient {
+  return new TelegramClient(new StringSession(sessionString), apiId, apiHash, {
+    connectionRetries: 2,
+    deviceModel: fp.deviceModel,
+    systemVersion: fp.systemVersion,
+    appVersion: fp.appVersion,
+    langCode: fp.langCode,
+    systemLangCode: fp.systemLangCode || fp.langCode,
+    proxy: buildProxyOption(proxyId),
+  });
+}
+
+function mapTelegramErrorToAccountState(account: StoredAccountRow, err: unknown): string {
+  const e = err as { errorMessage?: string; message?: string; seconds?: number };
+  const code = e?.errorMessage || e?.message || 'UNKNOWN_ERROR';
+
+  if (code.includes('FLOOD_WAIT') || typeof e?.seconds === 'number') {
+    const waitSec = e?.seconds || 60;
+    upsertAccount({
+      ...account,
+      state: 'FloodWait',
+      floodWaitSeconds: waitSec,
+      spamBotSummary: `رصد FloodWaitError لمدة ${waitSec} ثانية`,
+      lastCheckedAt: new Date().toISOString(),
+    });
+    incrementDailyStat('errors', 1);
+    appendLogEntry('FloodWaitError', account.phone, `انتظار إجباري ${waitSec} ثانية من خوادم تيليغرام`, 'warning');
+    return `تقييد مؤقت من تيليغرام (FloodWait): يرجى الانتظار ${waitSec} ثانية.`;
+  }
+
+  if (code.includes('PEER_FLOOD')) {
+    const until = new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString();
+    upsertAccount({
+      ...account,
+      state: 'Quarantined',
+      quarantineUntilIso: until,
+      trustScore: Math.max(10, account.trustScore - 25),
+      spamBotSummary: 'PeerFloodError — تم عزل الحساب تلقائياً في الحجر الصحي 72 ساعة',
+      lastCheckedAt: new Date().toISOString(),
+    });
+    incrementDailyStat('errors', 1);
+    appendLogEntry('PeerFloodError', account.phone, 'تقييد سبام من تيليغرام — عزل تلقائي 72 ساعة', 'critical');
+    return 'تم تقييد الحساب (PeerFloodError) ونقله تلقائياً إلى الحجر الصحي 72 ساعة.';
+  }
+
+  if (code.includes('AUTH_KEY_UNREGISTERED') || code.includes('SESSION_REVOKED')) {
+    upsertAccount({
+      ...account,
+      state: 'Session Revoked',
+      spamBotSummary: 'تم إلغاء الجلسة من جهاز آخر',
+      lastCheckedAt: new Date().toISOString(),
+    });
+    incrementDailyStat('errors', 1);
+    return 'انتهت صلاحية الجلسة أو تم إلغاؤها (Session Revoked).';
+  }
+
+  if (code.includes('PHONE_NUMBER_BANNED')) {
+    upsertAccount({
+      ...account,
+      state: 'Banned',
+      trustScore: 0,
+      spamBotSummary: 'رقم الهاتف محظور في تيليغرام',
+      lastCheckedAt: new Date().toISOString(),
+    });
+    incrementDailyStat('errors', 1);
+    return 'رقم الهاتف محظور نهائياً من تيليغرام.';
+  }
+
+  return code;
+}
+
+export async function startRealPhoneLogin(params: {
+  phone: string;
+  displayName: string;
+  apiKeyId: string;
+  proxyId: string | null;
+  fingerprint: DeviceFingerprint;
+  fingerprintId?: number | null;
+}) {
+  const savedFp = params.fingerprintId ? getFingerprintById(params.fingerprintId, true) : null;
+  const resolvedFp: DeviceFingerprint = savedFp
+    ? {
+        deviceModel: savedFp.deviceModel,
+        systemVersion: savedFp.systemVersion,
+        appVersion: savedFp.appVersion,
+        langCode: savedFp.langCode,
+        systemLangCode: savedFp.systemLangCode,
+        langPack: savedFp.langPack,
+        timezone: savedFp.timezone,
+      }
+    : params.fingerprint;
+
+  const apiKey = getApiKeyById(params.apiKeyId);
+  const numericApiId = savedFp?.apiId ?? (apiKey ? Number(apiKey.apiId) : 0);
+  const resolvedApiHash = savedFp?.apiHashPlain ?? apiKey?.apiHash ?? '';
+
+  if (!numericApiId || !Number.isFinite(numericApiId) || !resolvedApiHash) {
+    throw new Error('مفتاح API المحدد غير موجود — أضف API ID / API Hash حقيقي أولاً.');
+  }
+
+  const effectiveProxyId = params.proxyId ?? apiKey?.boundProxyId ?? null;
+  const client = createClient('', numericApiId, resolvedApiHash, resolvedFp, effectiveProxyId);
+  await client.connect();
+  const res = await client.sendCode(
+    { apiId: numericApiId, apiHash: resolvedApiHash },
+    params.phone.replace(/\s+/g, '')
+  );
+
+  const loginToken = crypto.randomUUID();
+  pendingLogins.set(loginToken, {
+    client,
+    phone: params.phone.trim(),
+    phoneCodeHash: res.phoneCodeHash,
+    apiId: numericApiId,
+    apiHash: resolvedApiHash,
+    apiKeyId: apiKey?.id ?? params.apiKeyId,
+    proxyId: effectiveProxyId,
+    displayName: params.displayName.trim() || params.phone.trim(),
+    fingerprint: resolvedFp,
+    createdAt: Date.now(),
+  });
+
+  appendLogEntry('System', params.phone.trim(), 'تم إرسال رمز التحقق الفعلي من تيليغرام', 'info');
+  return { loginToken, isCodeViaApp: res.isCodeViaApp };
+}
+
+export async function completeRealPhoneLogin(params: {
+  loginToken: string;
+  code?: string;
+  password?: string;
+}): Promise<{ needs2FA?: boolean; account?: StoredAccountRow }> {
+  const sess = pendingLogins.get(params.loginToken);
+  if (!sess) {
+    throw new Error('انتهت مهلة جلسة تسجيل الدخول — يرجى إعادة إرسال الرمز.');
+  }
+
+  try {
+    if (params.code && !params.password) {
+      try {
+        await sess.client.invoke(
+          new Api.auth.SignIn({
+            phoneNumber: sess.phone.replace(/\s+/g, ''),
+            phoneCodeHash: sess.phoneCodeHash,
+            phoneCode: params.code.trim(),
+          })
+        );
+      } catch (err) {
+        const msg = (err as { errorMessage?: string }).errorMessage || '';
+        if (msg.includes('SESSION_PASSWORD_NEEDED')) {
+          return { needs2FA: true };
+        }
+        throw err;
+      }
+    } else if (params.password) {
+      const passwordInfo = await sess.client.invoke(new Api.account.GetPassword());
+      const srp = await computeCheck(passwordInfo, params.password);
+      await sess.client.invoke(new Api.auth.CheckPassword({ password: srp }));
+    } else {
+      throw new Error('يرجى إدخال رمز التحقق أو كلمة مرور 2FA.');
+    }
+
+    const me = (await sess.client.getMe()) as Api.User;
+    let bioText = '';
+    try {
+      const full = await sess.client.invoke(new Api.users.GetFullUser({ id: new Api.InputUserSelf() }));
+      bioText = full.fullUser.about || '';
+    } catch {
+      // ignore if GetFullUser fails
+    }
+    const savedSession = String(sess.client.session.save() ?? '');
+    const displayName =
+      [me.firstName, me.lastName].filter(Boolean).join(' ') || sess.displayName || sess.phone;
+    const hasAvatar = Boolean(me.photo);
+    const hasBio = Boolean(bioText.trim());
+    const trust = calculateTrustScore({
+      sessionAgeDays: 1,
+      has2FA: Boolean(params.password),
+      hasAvatar,
+      hasBio,
+      warmingHours: 0,
+      state: 'Active',
+    });
+
+    const resolvedPhone = me.phone ? `+${me.phone}` : sess.phone;
+    const newAccount: StoredAccountRow = {
+      id: `acc-${me.id.toString()}`,
+      phone: resolvedPhone,
+      displayName,
+      username: me.username ? `@${me.username}` : '',
+      state: 'Active',
+      sessionFormat: 'StringSession',
+      sessionString: savedSession,
+      proxyId: sess.proxyId,
+      apiKeyId: sess.apiKeyId,
+      fingerprint: sess.fingerprint,
+      has2FA: Boolean(params.password),
+      hasAvatar,
+      hasBio,
+      bio: bioText || undefined,
+      sessionAgeDays: 1,
+      warmingHours: 0,
+      trustScore: trust,
+      dailyAddsUsed: 0,
+      dailyAddsCap: 35,
+      dailyDmsUsed: 0,
+      floodWaitSeconds: 0,
+      quarantineUntilIso: null,
+      spamBotSummary: 'متصل بجلسة MTProto حقيقية',
+      lastCheckedAt: new Date().toISOString(),
+      folderId: 1,
+      phoneCountryCode: extractPhoneCountryCode(resolvedPhone),
+      appVersion: sess.fingerprint.appVersion,
+      silentCheckStatus: 'ok',
+    };
+
+    upsertAccount(newAccount);
+    await sess.client.disconnect();
+    pendingLogins.delete(params.loginToken);
+
+    appendLogEntry('System', newAccount.phone, 'تم تسجيل الدخول الفعلي وحفظ الجلسة المشفرة', 'success');
+    const { sessionString: _omitted, ...publicAccount } = newAccount;
+    return { account: publicAccount };
+  } catch (err) {
+    const message = (err as { errorMessage?: string; message?: string }).errorMessage ||
+      (err instanceof Error ? err.message : 'فشل التحقق من الرمز.');
+    throw new Error(message);
+  }
+}
+
+export async function importRealSessionString(params: {
+  sessionString: string;
+  apiKeyId: string;
+  proxyId: string | null;
+  format: SessionFormat;
+  fingerprint: DeviceFingerprint;
+  fingerprintId?: number | null;
+}) {
+  const savedFp = params.fingerprintId ? getFingerprintById(params.fingerprintId, true) : null;
+  const resolvedFp: DeviceFingerprint = savedFp
+    ? {
+        deviceModel: savedFp.deviceModel,
+        systemVersion: savedFp.systemVersion,
+        appVersion: savedFp.appVersion,
+        langCode: savedFp.langCode,
+        systemLangCode: savedFp.systemLangCode,
+        langPack: savedFp.langPack,
+        timezone: savedFp.timezone,
+      }
+    : params.fingerprint;
+
+  const apiKey = getApiKeyById(params.apiKeyId);
+  if (!apiKey) {
+    throw new Error('مفتاح API غير موجود.');
+  }
+  const converted = convertSessionInputToGramJs(params.sessionString, params.format);
+  const numericApiId = savedFp?.apiId ?? Number(apiKey.apiId);
+  const resolvedApiHash = savedFp?.apiHashPlain ?? apiKey.apiHash;
+  const effectiveProxyId = params.proxyId ?? apiKey.boundProxyId ?? null;
+  const client = createClient(converted.sessionString, numericApiId, resolvedApiHash, resolvedFp, effectiveProxyId);
+  await client.connect();
+  try {
+    const me = (await client.getMe()) as Api.User;
+    let bioText = '';
+    try {
+      const full = await client.invoke(new Api.users.GetFullUser({ id: new Api.InputUserSelf() }));
+      bioText = full.fullUser.about || '';
+    } catch {
+      // ignore if GetFullUser fails
+    }
+    const savedSession = String(client.session.save() ?? converted.sessionString);
+    const hasBio = Boolean(bioText.trim());
+    const resolvedPhone = me.phone ? `+${me.phone}` : 'غير محدد';
+    const acc: StoredAccountRow = {
+      id: `acc-${me.id.toString()}`,
+      phone: resolvedPhone,
+      displayName: [me.firstName, me.lastName].filter(Boolean).join(' ') || me.username || 'حساب مستورد',
+      username: me.username ? `@${me.username}` : '',
+      state: 'Active',
+      sessionFormat: converted.detectedFormat,
+      sessionString: savedSession,
+      proxyId: effectiveProxyId,
+      apiKeyId: apiKey.id,
+      fingerprint: resolvedFp,
+      has2FA: true,
+      hasAvatar: Boolean(me.photo),
+      hasBio,
+      bio: bioText || undefined,
+      sessionAgeDays: 15,
+      warmingHours: 4,
+      trustScore: calculateTrustScore({
+        sessionAgeDays: 15,
+        has2FA: true,
+        hasAvatar: Boolean(me.photo),
+        hasBio,
+        warmingHours: 4,
+        state: 'Active',
+      }),
+      dailyAddsUsed: 0,
+      dailyAddsCap: 35,
+      dailyDmsUsed: 0,
+      floodWaitSeconds: 0,
+      quarantineUntilIso: null,
+      spamBotSummary: `تم التحقق من الجلسة المستوردة (${converted.detectedFormat}) بنجاح`,
+      lastCheckedAt: new Date().toISOString(),
+      folderId: 1,
+      phoneCountryCode: extractPhoneCountryCode(resolvedPhone),
+      appVersion: resolvedFp.appVersion,
+      silentCheckStatus: 'ok',
+    };
+    upsertAccount(acc);
+    appendLogEntry('System', acc.phone, `تم تحويل واستيراد جلسة (${converted.detectedFormat} -> GramJS) بنجاح`, 'success');
+    const { sessionString: _s, ...pub } = acc;
+    return pub;
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
+}
+
+export function exportAccountSessionBundle(accountId: string) {
+  const acc = getAccountById(accountId, true);
+  if (!acc || !acc.sessionString) {
+    throw new Error('الحساب غير موجود أو لا يحتوي على جلسة متصلة.');
+  }
+  const apiKey = acc.apiKeyId ? getApiKeyById(acc.apiKeyId) : null;
+  return {
+    phone: acc.phone,
+    displayName: acc.displayName,
+    username: acc.username,
+    format: acc.sessionFormat,
+    stringSession: acc.sessionString,
+    jsonBundle: {
+      phone: acc.phone,
+      username: acc.username,
+      api_id: apiKey?.apiId || null,
+      session_string: acc.sessionString,
+      device_model: acc.fingerprint.deviceModel,
+      system_version: acc.fingerprint.systemVersion,
+      app_version: acc.fingerprint.appVersion,
+      lang_code: acc.fingerprint.langCode,
+    },
+  };
+}
+
+async function withAccountClient<T>(
+  accountId: string,
+  fn: (client: TelegramClient, account: StoredAccountRow) => Promise<T>
+): Promise<T> {
+  const account = getAccountById(accountId, true);
+  if (!account) throw new Error('الحساب غير موجود.');
+  if (!account.sessionString) {
+    throw new Error('هذا الحساب لا يمتلك جلسة MTProto متصلة — قم بتسجيل الدخول أو استيراد StringSession.');
+  }
+  const apiKey = account.apiKeyId ? getApiKeyById(account.apiKeyId) : null;
+  if (!apiKey) {
+    throw new Error('لا يوجد مفتاح API مربوط بهذا الحساب.');
+  }
+  const client = createClient(
+    account.sessionString,
+    Number(apiKey.apiId),
+    apiKey.apiHash,
+    account.fingerprint,
+    account.proxyId
+  );
+  await client.connect();
+  try {
+    return await fn(client, account);
+  } catch (err) {
+    const mappedMsg = mapTelegramErrorToAccountState(account, err);
+    throw new Error(mappedMsg);
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
+}
+
+export async function runRealSpamBotCheck(accountId: string) {
+  return withAccountClient(accountId, async (client, account) => {
+    await client.sendMessage('SpamBot', { message: '/start' });
+    await new Promise((r) => setTimeout(r, 1500));
+    const msgs = await client.getMessages('SpamBot', { limit: 1 });
+    const replyText = msgs[0]?.message || 'لم يرد @SpamBot خلال المهلة.';
+    const parsed = parseSpamBotReply(replyText);
+
+    const nextState: StoredAccountRow['state'] =
+      parsed.status === 'free'
+        ? 'Active'
+        : parsed.status === 'temporary'
+        ? 'Quarantined'
+        : parsed.status === 'permanent'
+        ? 'Banned'
+        : 'PeerFlood';
+
+    const updated: StoredAccountRow = {
+      ...account,
+      state: nextState,
+      quarantineUntilIso: parsed.releaseIso,
+      trustScore: calculateTrustScore({
+        sessionAgeDays: account.sessionAgeDays,
+        has2FA: account.has2FA,
+        hasAvatar: account.hasAvatar,
+        hasBio: account.hasBio,
+        warmingHours: account.warmingHours,
+        state: nextState,
+      }),
+      spamBotSummary: replyText.slice(0, 240),
+      lastCheckedAt: new Date().toISOString(),
+    };
+    upsertAccount(updated);
+    appendLogEntry(
+      'System',
+      account.phone,
+      `نتيجة @SpamBot (${parsed.status}): ${replyText.slice(0, 120)}`,
+      parsed.status === 'free' ? 'success' : 'warning'
+    );
+    const { sessionString: _s, ...pub } = updated;
+    return pub;
+  });
+}
+
+export async function submitSpamBotAppeal(accountId: string, appealText: string) {
+  return withAccountClient(accountId, async (client, account) => {
+    await client.sendMessage('SpamBot', { message: '/start' });
+    await new Promise((r) => setTimeout(r, 1200));
+    const msgs = await client.getMessages('SpamBot', { limit: 1 });
+    const latest = msgs[0];
+    // Try clicking "This is a mistake" / first callback button if present, then send standard answers + appeal text
+    try {
+      if (latest && latest.buttons && latest.buttons.length > 0) {
+        const flatButtons = latest.buttons.flat();
+        const mistakeBtn =
+          flatButtons.find((b) => /mistake|خطأ|appeal|complaint/i.test(b.text || '')) ?? flatButtons[flatButtons.length - 1];
+        if (mistakeBtn) {
+          await mistakeBtn.click({});
+          await new Promise((r) => setTimeout(r, 900));
+        }
+      }
+    } catch {
+      // Fallback to direct text replies below
+    }
+
+    await client.sendMessage('SpamBot', { message: 'This is a mistake' });
+    await new Promise((r) => setTimeout(r, 800));
+    await client.sendMessage('SpamBot', { message: 'Yes' });
+    await new Promise((r) => setTimeout(r, 800));
+    await client.sendMessage('SpamBot', { message: 'No! Never did that!' });
+    await new Promise((r) => setTimeout(r, 800));
+    await client.sendMessage('SpamBot', {
+      message: appealText.trim() || 'Hello Telegram Team, I believe my account was limited by mistake during normal communication. Please review and lift the restriction.',
+    });
+    await new Promise((r) => setTimeout(r, 1200));
+    const reply = await client.getMessages('SpamBot', { limit: 1 });
+    const finalMsg = reply[0]?.message || 'تم إرسال طلب الالتماس إلى @SpamBot.';
+    upsertAccount({
+      ...account,
+      spamBotSummary: `تم إرسال التماس لـ @SpamBot: ${finalMsg.slice(0, 180)}`,
+      lastCheckedAt: new Date().toISOString(),
+    });
+    appendLogEntry('System', account.phone, 'تم إرسال طلب فك حظر/التماس رسمي إلى @SpamBot', 'info');
+    return { reply: finalMsg };
+  });
+}
+
+export async function runRealGroupScrape(params: {
+  accountId: string;
+  targetGroup: string;
+  mode: ExtractionMode;
+  limit: number;
+  options?: ScrapeExtractOptions;
+}): Promise<AudienceLead[]> {
+  const list = await withAccountClient(params.accountId, async (client, account) => {
+    const entity = await client.getEntity(params.targetGroup.trim());
+    const collected = new Map<string, AudienceLead>();
+    const maxCount = Math.min(500, Math.max(10, params.limit));
+
+    if (params.mode === 'channel_comments') {
+      let discussionPeer: Api.TypeEntityLike = entity;
+      try {
+        if (entity instanceof Api.Channel && entity.broadcast) {
+          const full = await client.invoke(new Api.channels.GetFullChannel({ channel: entity }));
+          const linkedId = (full.fullChat as { linkedChatId?: { toString(): string } }).linkedChatId;
+          if (linkedId) {
+            discussionPeer = await client.getEntity(Number(`-100${linkedId.toString()}`));
+          }
+        }
+      } catch {
+        // fallback to scanning replies/messages on entity directly
+      }
+
+      const msgs = await client.getMessages(discussionPeer, { limit: Math.min(300, maxCount) });
+      for (const m of msgs) {
+        if (collected.size >= maxCount) break;
+        const sender = await m.getSender().catch(() => null);
+        if (sender instanceof Api.User && !collected.has(sender.id.toString())) {
+          collected.set(sender.id.toString(), mapApiUserToLead(sender, params.targetGroup, m.message));
+        }
+      }
+    } else if (params.mode === 'message_history') {
+      const msgs = await client.getMessages(entity, { limit: maxCount });
+      for (const m of msgs) {
+        if (collected.size >= maxCount) break;
+        const sender = await m.getSender().catch(() => null);
+        if (sender instanceof Api.User && !collected.has(sender.id.toString())) {
+          collected.set(sender.id.toString(), mapApiUserToLead(sender, params.targetGroup, m.message));
+        }
+      }
+    } else if (params.mode === 'alpha_numeric') {
+      const prefixes = [
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+        'ا', 'أ', 'ب', 'ت', 'ج', 'ح', 'خ', 'د', 'ر', 'س', 'ش', 'ص', 'ع', 'ف', 'ق', 'ك', 'ل', 'م', 'ن', 'ه', 'و', 'ي',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+      ];
+      for (const q of prefixes) {
+        if (collected.size >= maxCount) break;
+        const chunk = await client.getParticipants(entity, {
+          limit: Math.min(100, maxCount - collected.size),
+          filter: new Api.ChannelParticipantsSearch({ q }),
+        });
+        for (const u of chunk) {
+          if (u instanceof Api.User && !collected.has(u.id.toString())) {
+            collected.set(u.id.toString(), mapApiUserToLead(u, params.targetGroup));
+          }
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } else {
+      const filter =
+        params.mode === 'admins_only'
+          ? new Api.ChannelParticipantsAdmins()
+          : new Api.ChannelParticipantsSearch({ q: '' });
+
+      let offset = 0;
+      while (collected.size < maxCount) {
+        const batchSize = Math.min(200, maxCount - collected.size);
+        const participants = await client.getParticipants(entity, {
+          limit: batchSize,
+          offset,
+          filter,
+        });
+        if (!participants || participants.length === 0) break;
+        for (const u of participants) {
+          if (u instanceof Api.User && !collected.has(u.id.toString())) {
+            collected.set(
+              u.id.toString(),
+              mapApiUserToLead(u, params.targetGroup, undefined, params.mode === 'admins_only')
+            );
+          }
+        }
+        offset += participants.length;
+        if (participants.length < batchSize) break;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+
+    const rawList = Array.from(collected.values());
+    const filteredList = params.options ? filterScrapedLeads(rawList, params.options) : rawList;
+    if (filteredList.length > 0) {
+      upsertLeads(filteredList);
+      incrementDailyStat('scrapes', filteredList.length);
+    }
+    appendLogEntry(
+      'System',
+      account.phone,
+      `تم سحب ${filteredList.length} عضو فعلي من ${params.targetGroup} (${params.mode})`,
+      'success'
+    );
+    return filteredList;
+  });
+
+  if (params.options?.enrichBios && list.length > 0) {
+    try {
+      await enrichLeadsBios(
+        params.accountId,
+        list.slice(0, 15).map((l) => l.id)
+      );
+    } catch {
+      // non-fatal if bio enrichment hits FloodWait
+    }
+  }
+
+  return list;
+}
+
+export async function enrichLeadsBios(accountId: string, leadIds: string[]) {
+  const allLeads = listLeads();
+  const targets = allLeads.filter((l) => leadIds.includes(l.id) && (l.username || /^\d+$/.test(l.userId))).slice(0, 25);
+  if (targets.length === 0) return { enrichedCount: 0 };
+
+  return withAccountClient(accountId, async (client, account) => {
+    const updatedLeads: AudienceLead[] = [];
+    for (const lead of targets) {
+      try {
+        const peer = lead.username || lead.userId;
+        const full = await client.invoke(new Api.users.GetFullUser({ id: peer }));
+        const about = full.fullUser.about?.trim() || '';
+        if (about) {
+          updatedLeads.push({ ...lead, bio: about });
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      } catch {
+        // skip peers without access
+      }
+    }
+    if (updatedLeads.length > 0) {
+      upsertLeads(updatedLeads);
+    }
+    appendLogEntry('System', account.phone, `تم إثراء النبذة الشخصية (Bio) لـ ${updatedLeads.length} عضو`, 'success');
+    return { enrichedCount: updatedLeads.length };
+  });
+}
+
+export async function discoverTelegramChannels(params: {
+  accountId: string;
+  query?: string;
+  seedChannel?: string;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    const results: Array<{
+      id: string;
+      title: string;
+      username: string;
+      participantsCount: number;
+      isBroadcast: boolean;
+    }> = [];
+    const seen = new Set<string>();
+
+    const pushChat = (chat: Api.TypeChat) => {
+      if (chat instanceof Api.Channel) {
+        const id = chat.id.toString();
+        if (seen.has(id)) return;
+        seen.add(id);
+        results.push({
+          id: `-100${id}`,
+          title: chat.title || 'قناة/مجموعة',
+          username: chat.username ? `@${chat.username}` : '',
+          participantsCount: typeof chat.participantsCount === 'number' ? chat.participantsCount : 0,
+          isBroadcast: Boolean(chat.broadcast),
+        });
+      }
+    };
+
+    if (params.query?.trim()) {
+      const searchRes = await client.invoke(
+        new Api.contacts.Search({ q: params.query.trim(), limit: 30 })
+      );
+      for (const ch of searchRes.chats) {
+        pushChat(ch);
+      }
+    }
+
+    if (params.seedChannel?.trim()) {
+      const entity = await client.getInputEntity(params.seedChannel.trim());
+      const recs = await client.invoke(
+        new Api.channels.GetChannelRecommendations({ channel: entity })
+      );
+      for (const ch of recs.chats) {
+        pushChat(ch);
+      }
+    }
+
+    appendLogEntry('System', account.phone, `تم اكتشاف ${results.length} قناة ومجموعة عبر MTProto`, 'info');
+    return results;
+  });
+}
+
+function mapApiUserToLead(
+  u: Api.User,
+  sourceGroup: string,
+  recentMessage?: string,
+  forceAdmin = false
+): AudienceLead {
+  let lastSeen: AudienceLead['lastSeen'] = 'recently';
+  if (u.status instanceof Api.UserStatusOnline) lastSeen = 'online';
+  else if (u.status instanceof Api.UserStatusOffline) {
+    const diffHours = (Date.now() / 1000 - u.status.wasOnline) / 3600;
+    if (diffHours <= 24) lastSeen = '24h';
+    else if (diffHours <= 72) lastSeen = '3d';
+    else if (diffHours <= 168) lastSeen = 'week';
+  }
+
+  return {
+    id: `lead-${u.id.toString()}`,
+    userId: u.id.toString(),
+    username: u.username ? `@${u.username}` : '',
+    displayName: [u.firstName, u.lastName].filter(Boolean).join(' ') || u.username || u.id.toString(),
+    bio: '',
+    phone: u.phone ? `+${u.phone}` : undefined,
+    isBot: Boolean(u.bot),
+    isAdmin: forceAdmin,
+    isDeleted: Boolean(u.deleted),
+    hasPhoto: Boolean(u.photo),
+    isPremium: Boolean(u.premium),
+    lastSeen,
+    sourceGroup,
+    recentMessage,
+    inDmFallbackQueue: false,
+  };
+}
+
+export async function runRealPhoneCheck(accountId: string, phones: string[]) {
+  return withAccountClient(accountId, async (client, account) => {
+    const cleanPhones = phones.map((p) => p.trim()).filter(Boolean).slice(0, 100);
+    const foundByPhone = new Map<string, { userId: string; username: string; displayName: string }>();
+    const toCleanupUsers: Api.User[] = [];
+
+    for (let offset = 0; offset < cleanPhones.length; offset += 25) {
+      const slice = cleanPhones.slice(offset, offset + 25);
+      const contacts = slice.map(
+        (phone, idx) =>
+          new Api.InputPhoneContact({
+            clientId: (offset + idx + 1) as unknown as Api.long,
+            phone,
+            firstName: `Check${offset + idx + 1}`,
+            lastName: '',
+          })
+      );
+      const imported = await client.invoke(new Api.contacts.ImportContacts({ contacts }));
+      for (const u of imported.users) {
+        if (u instanceof Api.User) {
+          toCleanupUsers.push(u);
+          if (u.phone) {
+            foundByPhone.set(`+${u.phone}`, {
+              userId: u.id.toString(),
+              username: u.username ? `@${u.username}` : 'بدون معرف',
+              displayName: [u.firstName, u.lastName].filter(Boolean).join(' ') || u.username || `+${u.phone}`,
+            });
+          }
+        }
+      }
+      if (offset + 25 < cleanPhones.length) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
+
+    // Automatically remove temporary test contacts so host account stays clean
+    if (toCleanupUsers.length > 0) {
+      try {
+        await client.invoke(
+          new Api.contacts.DeleteContacts({
+            id: toCleanupUsers.slice(0, 100),
+          })
+        );
+      } catch {
+        // Ignore cleanup failures
+      }
+    }
+
+    appendLogEntry(
+      'System',
+      account.phone,
+      `فحص ${cleanPhones.length} رقم هاتف (عُثر على ${foundByPhone.size} مسجل في تيليغرام + تنظيف جهات الاتصال)`,
+      'success'
+    );
+
+    return cleanPhones.map((phone) => {
+      const normalized = phone.startsWith('+') ? phone : `+${phone}`;
+      const hit = foundByPhone.get(normalized.replace(/\s+/g, ''));
+      return {
+        phone,
+        registered: Boolean(hit),
+        userId: hit?.userId ?? '—',
+        username: hit?.username ?? 'غير مسجل',
+        displayName: hit?.displayName ?? '',
+      };
+    });
+  });
+}
+
+export async function syncRealInboxFromAccount(accountId: string) {
+  return withAccountClient(accountId, async (client, account) => {
+    const dialogs = await client.getDialogs({ limit: 15 });
+    let syncedCount = 0;
+    for (const d of dialogs) {
+      if (!d.isUser || !d.entity || !(d.entity instanceof Api.User) || d.entity.bot) continue;
+      const peer = d.entity;
+      const threadId = `th-${account.id}-${peer.id.toString()}`;
+      upsertThread({
+        id: threadId,
+        peerId: peer.id.toString(),
+        leadName: [peer.firstName, peer.lastName].filter(Boolean).join(' ') || peer.username || peer.id.toString(),
+        leadUsername: peer.username ? `@${peer.username}` : '',
+        accountId: account.id,
+        accountPhone: account.phone,
+        accountName: account.displayName,
+        unreadCount: d.unreadCount || 0,
+        status: d.unreadCount > 0 ? 'new' : 'replied',
+      });
+      const msgs = await client.getMessages(peer, { limit: 10 });
+      let lastOutboundIso: string | undefined;
+      for (const m of msgs.reverse()) {
+        if (!m.message) continue;
+        if (m.out) {
+          lastOutboundIso = new Date(m.date * 1000).toISOString();
+        }
+        insertMessage(threadId, {
+          id: `msg-${threadId}-${m.id}`,
+          sender: m.out ? 'account' : 'lead',
+          text: m.message,
+          timestamp: new Date(m.date * 1000).toTimeString().slice(0, 5),
+        });
+      }
+      if (lastOutboundIso) {
+        markThreadOutbound(threadId, lastOutboundIso);
+      }
+      syncedCount += 1;
+    }
+    appendLogEntry('System', account.phone, `تمت مزامنة ${syncedCount} محادثة فعلية في صندوق الوارد الموحد`, 'success');
+    return { syncedCount };
+  });
+}
+
+export async function markThreadReadOnTelegram(threadId: string, accountId?: string, peerId?: string) {
+  markThreadReadInDb(threadId);
+  if (accountId && peerId && !accountId.startsWith('bot-')) {
+    try {
+      await withAccountClient(accountId, async (client) => {
+        await client.markAsRead(peerId);
+      });
+    } catch {
+      // keep local read state cleared even if remote peer fails
+    }
+  }
+}
+
+export async function sendRealDirectMessage(params: {
+  accountId: string;
+  peer: string;
+  text: string;
+  threadId?: string;
+  leadDisplayName?: string;
+  markFollowUpSent?: boolean;
+  followUpStep?: number;
+  forwardFromChannel?: string;
+  forwardMsgId?: number;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    let sentSummary = params.text;
+    if (params.forwardFromChannel && params.forwardMsgId) {
+      const fromEntity = await client.getEntity(params.forwardFromChannel.trim());
+      await client.forwardMessages(params.peer, {
+        messages: [params.forwardMsgId],
+        fromPeer: fromEntity,
+      });
+      sentSummary = `[إعادة توجيه من ${params.forwardFromChannel} #${params.forwardMsgId}] ${params.text || ''}`.trim();
+    } else {
+      await client.sendMessage(params.peer, { message: params.text });
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const nowTime = now.toTimeString().slice(0, 5);
+    let targetThreadId = params.threadId;
+    if (!targetThreadId) {
+      const cleanPeer = params.peer.replace(/^@/, '');
+      targetThreadId = `th-${account.id}-${cleanPeer}`;
+      upsertThread({
+        id: targetThreadId,
+        peerId: params.peer,
+        leadName: params.leadDisplayName || params.peer,
+        leadUsername: params.peer.startsWith('@') ? params.peer : '',
+        accountId: account.id,
+        accountPhone: account.phone,
+        accountName: account.displayName,
+        unreadCount: 0,
+        status: 'replied',
+        lastOutboundAt: nowIso,
+        followUpSent: Boolean(params.markFollowUpSent),
+        followUpStep: params.followUpStep ?? 0,
+      });
+    } else {
+      markThreadOutbound(targetThreadId, nowIso, params.markFollowUpSent, params.followUpStep);
+    }
+    insertMessage(targetThreadId, {
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      sender: 'account',
+      text: sentSummary,
+      timestamp: nowTime,
+    });
+    upsertAccount({
+      ...account,
+      dailyDmsUsed: account.dailyDmsUsed + 1,
+    });
+    incrementDailyStat('dms', 1);
+    return { ok: true, timestamp: nowTime, threadId: targetThreadId };
+  });
+}
+
+// ==========================================
+// Official Telegram Bot API
+// ==========================================
+async function callBotApi<T>(token: string, method: string, body?: Record<string, unknown>): Promise<T> {
+  const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/${method}`;
+  const res = await fetch(url, {
+    method: body ? 'POST' : 'GET',
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = (await res.json()) as { ok: boolean; result?: T; description?: string };
+  if (!res.ok || !json.ok || json.result === undefined) {
+    throw new Error(json.description || `فشل استدعاء Telegram Bot API (${method})`);
+  }
+  return json.result;
+}
+
+export async function registerRealBotToken(token: string) {
+  const clean = token.trim();
+  if (!clean.includes(':')) {
+    throw new Error('صيغة توكن البوت غير صالحة (يجب أن تتضمن رقم البوت والمفتاح مفصولين بنقطتين :).');
+  }
+  const me = await callBotApi<{ id: number; first_name: string; username: string }>(clean, 'getMe');
+  const entry = {
+    id: `bot-${me.id}`,
+    botUsername: `@${me.username}`,
+    botName: me.first_name,
+    token: clean,
+    maskedToken: `${clean.slice(0, 6)}••••${clean.slice(-4)}`,
+    createdAt: new Date().toISOString().slice(0, 10),
+  };
+  insertBotToken(entry);
+  appendLogEntry('System', entry.botUsername, `تم ربط البوت الرسمي ${entry.botUsername} عبر Telegram Bot API`, 'success');
+  return listBotTokens();
+}
+
+export async function syncBotUpdatesToInbox(botId: string) {
+  const bot = getBotTokenById(botId);
+  if (!bot) throw new Error('البوت المحدد غير موجود.');
+  const updates = await callBotApi<
+    Array<{
+      update_id: number;
+      message?: {
+        message_id: number;
+        date: number;
+        text?: string;
+        chat: { id: number; type: string; first_name?: string; username?: string; title?: string };
+      };
+    }>
+  >(bot.token, 'getUpdates');
+
+  let count = 0;
+  for (const u of updates) {
+    const m = u.message;
+    if (!m || !m.text) continue;
+    const chatId = String(m.chat.id);
+    const threadId = `th-bot-${bot.id}-${chatId}`;
+    upsertThread({
+      id: threadId,
+      peerId: chatId,
+      leadName: m.chat.first_name || m.chat.title || chatId,
+      leadUsername: m.chat.username ? `@${m.chat.username}` : `ID:${chatId}`,
+      accountId: bot.id,
+      accountPhone: bot.botUsername,
+      accountName: bot.botName,
+      unreadCount: 1,
+      status: 'new',
+    });
+    insertMessage(threadId, {
+      id: `msg-bot-${m.message_id}`,
+      sender: 'lead',
+      text: m.text,
+      timestamp: new Date(m.date * 1000).toTimeString().slice(0, 5),
+    });
+    count += 1;
+  }
+  return { syncedMessages: count };
+}
+
+export async function sendBotReplyMessage(
+  botId: string,
+  chatId: string,
+  text: string,
+  threadId?: string,
+  markFollowUpSent?: boolean,
+  followUpStep?: number
+) {
+  const bot = getBotTokenById(botId);
+  if (!bot) throw new Error('البوت المحدد غير موجود.');
+  await callBotApi(bot.token, 'sendMessage', { chat_id: chatId, text });
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 5);
+  if (threadId) {
+    insertMessage(threadId, {
+      id: `msg-bot-out-${Date.now()}`,
+      sender: 'account',
+      text,
+      timestamp: ts,
+    });
+    markThreadOutbound(threadId, now.toISOString(), markFollowUpSent, followUpStep);
+  }
+  incrementDailyStat('dms', 1);
+  return { ok: true, timestamp: ts };
+}
+
+export async function sendBotRichPost(params: {
+  botId: string;
+  chatId: string;
+  text: string;
+  mediaUrl?: string;
+  buttonText?: string;
+  buttonUrl?: string;
+}) {
+  const bot = getBotTokenById(params.botId);
+  if (!bot) throw new Error('البوت غير موجود.');
+
+  const replyMarkup =
+    params.buttonText?.trim() && params.buttonUrl?.trim()
+      ? {
+          inline_keyboard: [[{ text: params.buttonText.trim(), url: params.buttonUrl.trim() }]],
+        }
+      : undefined;
+
+  if (params.mediaUrl?.trim()) {
+    const result = await callBotApi<{ message_id: number }>(bot.token, 'sendPhoto', {
+      chat_id: params.chatId.trim(),
+      photo: params.mediaUrl.trim(),
+      caption: params.text.trim() || undefined,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    appendLogEntry('System', bot.botUsername, `نشر منشور وسائط في ${params.chatId} (#${result.message_id})`, 'success');
+    return result;
+  }
+
+  const result = await callBotApi<{ message_id: number }>(bot.token, 'sendMessage', {
+    chat_id: params.chatId.trim(),
+    text: params.text.trim(),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+  appendLogEntry('System', bot.botUsername, `نشر منشور رسمي في ${params.chatId} (#${result.message_id})`, 'success');
+  return result;
+}
+
+export async function sendBotPollToChat(params: {
+  botId: string;
+  chatId: string;
+  question: string;
+  options: string[];
+}) {
+  const bot = getBotTokenById(params.botId);
+  if (!bot) throw new Error('البوت غير موجود.');
+  const result = await callBotApi<{ message_id: number }>(bot.token, 'sendPoll', {
+    chat_id: params.chatId.trim(),
+    question: params.question.trim(),
+    options: params.options.map((o) => ({ text: o.trim() })).filter((o) => o.text),
+    is_anonymous: true,
+  });
+  appendLogEntry('System', bot.botUsername, `تم نشر استطلاع فعلي في ${params.chatId} (ID: ${result.message_id})`, 'success');
+  return result;
+}
+
+export async function fetchBotChatSummary(botId: string, chatId: string) {
+  const bot = getBotTokenById(botId);
+  if (!bot) throw new Error('البوت غير موجود.');
+  const chat = await callBotApi<{ id: number; title?: string; username?: string; description?: string }>(
+    bot.token,
+    'getChat',
+    { chat_id: chatId.trim() }
+  );
+  const memberCount = await callBotApi<number>(bot.token, 'getChatMemberCount', { chat_id: chatId.trim() });
+  return { ...chat, memberCount };
+}
+
+export function getConnectedAccountsCount(): number {
+  return listAccounts(true).filter((a) => Boolean(a.sessionString)).length;
+}
+
+export async function updateAccountTelegramProfile(params: {
+  accountId: string;
+  firstName?: string;
+  lastName?: string;
+  bio?: string;
+  username?: string;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    const cleanBio = params.bio !== undefined ? params.bio.trim() : account.bio ?? '';
+    await client.invoke(
+      new Api.account.UpdateProfile({
+        firstName: params.firstName?.trim() || undefined,
+        lastName: params.lastName !== undefined ? params.lastName.trim() : undefined,
+        about: params.bio !== undefined ? cleanBio : undefined,
+      })
+    );
+
+    let nextUsername = account.username;
+    if (params.username !== undefined) {
+      const cleanU = params.username.trim().replace(/^@/, '');
+      if (cleanU && `@${cleanU}` !== account.username) {
+        await client.invoke(new Api.account.UpdateUsername({ username: cleanU }));
+        nextUsername = `@${cleanU}`;
+      }
+    }
+
+    const hasBio = Boolean(cleanBio);
+    const displayName =
+      [params.firstName?.trim(), params.lastName?.trim()].filter(Boolean).join(' ') || account.displayName;
+    const trustScore = calculateTrustScore({
+      sessionAgeDays: account.sessionAgeDays,
+      has2FA: account.has2FA,
+      hasAvatar: account.hasAvatar,
+      hasBio,
+      warmingHours: account.warmingHours,
+      state: account.state,
+    });
+    const updated: StoredAccountRow = {
+      ...account,
+      displayName,
+      username: nextUsername,
+      hasBio,
+      bio: cleanBio || undefined,
+      trustScore,
+      lastCheckedAt: new Date().toISOString(),
+    };
+    upsertAccount(updated);
+    appendLogEntry('System', account.phone, 'تم تحديث الملف الشخصي والمعرّف فعلياً على تيليغرام', 'success');
+    const { sessionString: _s, ...pub } = updated;
+    return pub;
+  });
+}
+
+export async function runRealWarmChannelAction(params: {
+  accountId: string;
+  channels: string[];
+  reactEmoji?: string;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    let readPosts = 0;
+    let reactedCount = 0;
+    const cleanChannels = params.channels.map((c) => c.trim()).filter(Boolean).slice(0, 5);
+
+    for (const ch of cleanChannels) {
+      const entity = await client.getEntity(ch);
+      const msgs = await client.getMessages(entity, { limit: 3 });
+      readPosts += msgs.length;
+      if (msgs.length > 0) {
+        await client.markAsRead(entity).catch(() => {});
+        if (params.reactEmoji) {
+          try {
+            await client.invoke(
+              new Api.messages.SendReaction({
+                peer: entity,
+                msgId: msgs[0].id,
+                reaction: [new Api.ReactionEmoji({ emoticon: params.reactEmoji })],
+              })
+            );
+            reactedCount += 1;
+          } catch {
+            // Skip gracefully if channel reactions are disabled
+          }
+        }
+      }
+    }
+
+    const nextHours = account.warmingHours + 1;
+    const nextTrust = calculateTrustScore({
+      sessionAgeDays: account.sessionAgeDays,
+      has2FA: account.has2FA,
+      hasAvatar: account.hasAvatar,
+      hasBio: account.hasBio,
+      warmingHours: nextHours,
+      state: account.state,
+    });
+    const updated: StoredAccountRow = {
+      ...account,
+      warmingHours: nextHours,
+      trustScore: nextTrust,
+      state: nextTrust >= 65 && account.state === 'Warming' ? 'Active' : account.state,
+      lastCheckedAt: new Date().toISOString(),
+    };
+    upsertAccount(updated);
+    appendLogEntry(
+      'System',
+      account.phone,
+      `جولة تسخين فعلية: قراءة ${readPosts} منشور وتفاعل ${reactedCount} في ${cleanChannels.join(', ')}`,
+      'success'
+    );
+    const { sessionString: _s, ...pub } = updated;
+    return { account: pub, readPosts, reactedCount };
+  });
+}
+
+export async function runRealMeshChat(params: {
+  fromAccountId: string;
+  toAccountId: string;
+  message: string;
+  twoWayReplyText?: string;
+}) {
+  const targetAccount = getAccountById(params.toAccountId, false);
+  if (!targetAccount) throw new Error('الحساب المستقبل غير موجود.');
+  const peer = targetAccount.username || targetAccount.phone;
+  if (!peer) throw new Error('الحساب المستقبل لا يمتلك يوزر أو رقم هاتف للمراسلة.');
+
+  const fromRes = await withAccountClient(params.fromAccountId, async (client, fromAcc) => {
+    try {
+      await client.invoke(
+        new Api.messages.SetTyping({
+          peer,
+          action: new Api.SendMessageTypingAction(),
+        })
+      );
+      await new Promise((r) => setTimeout(r, 900));
+    } catch {
+      // Typing indicator is optional
+    }
+    await client.sendMessage(peer, { message: params.message.trim() });
+    const nextHours = fromAcc.warmingHours + 1;
+    const nextTrust = calculateTrustScore({
+      sessionAgeDays: fromAcc.sessionAgeDays,
+      has2FA: fromAcc.has2FA,
+      hasAvatar: fromAcc.hasAvatar,
+      hasBio: fromAcc.hasBio,
+      warmingHours: nextHours,
+      state: fromAcc.state,
+    });
+    upsertAccount({
+      ...fromAcc,
+      warmingHours: nextHours,
+      trustScore: nextTrust,
+      lastCheckedAt: new Date().toISOString(),
+    });
+    appendLogEntry(
+      'System',
+      fromAcc.phone,
+      `محادثة بينية حقيقية إلى ${targetAccount.displayName} (${peer})`,
+      'success'
+    );
+    return { fromName: fromAcc.displayName, fromPeer: fromAcc.username || fromAcc.phone };
+  });
+
+  let replied = false;
+  if (params.twoWayReplyText?.trim() && fromRes.fromPeer) {
+    try {
+      await new Promise((r) => setTimeout(r, 1200));
+      await withAccountClient(params.toAccountId, async (replyClient, toAcc) => {
+        await replyClient.sendMessage(fromRes.fromPeer, { message: params.twoWayReplyText!.trim() });
+        const nextH = toAcc.warmingHours + 1;
+        upsertAccount({
+          ...toAcc,
+          warmingHours: nextH,
+          trustScore: calculateTrustScore({
+            sessionAgeDays: toAcc.sessionAgeDays,
+            has2FA: toAcc.has2FA,
+            hasAvatar: toAcc.hasAvatar,
+            hasBio: toAcc.hasBio,
+            warmingHours: nextH,
+            state: toAcc.state,
+          }),
+          lastCheckedAt: new Date().toISOString(),
+        });
+        replied = true;
+      });
+    } catch {
+      // non-fatal if reply fails
+    }
+  }
+
+  return { ok: true, from: fromRes.fromName, to: targetAccount.displayName, twoWayReplied: replied };
+}
+
+export async function fetchChannelArchiveMessages(params: {
+  accountId: string;
+  targetGroup: string;
+  limit: number;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    const entity = await client.getEntity(params.targetGroup.trim());
+    const maxCount = Math.min(100, Math.max(5, params.limit));
+    const msgs = await client.getMessages(entity, { limit: maxCount });
+    const items = msgs.map((m) => ({
+      id: m.id,
+      dateIso: new Date(m.date * 1000).toISOString(),
+      text: m.message || '',
+      views: typeof m.views === 'number' ? m.views : 0,
+      hasMedia: Boolean(m.media),
+    }));
+    appendLogEntry(
+      'System',
+      account.phone,
+      `أرشفة ${items.length} منشور فعلي من ${params.targetGroup}`,
+      'success'
+    );
+    return items;
+  });
+}
+
+export async function inviteSingleLeadToGroup(params: {
+  accountId: string;
+  targetGroup: string;
+  lead: AudienceLead;
+}): Promise<{ status: 'added' | 'privacy_restricted'; message: string }> {
+  const peerTarget = params.lead.username || params.lead.userId;
+  if (!peerTarget) {
+    throw new Error('العضو لا يمتلك معرفاً قابلاً للإضافة.');
+  }
+
+  return withAccountClient(params.accountId, async (client, account) => {
+    const channel = await client.getEntity(params.targetGroup.trim());
+    const userEntity = await client.getInputEntity(peerTarget);
+
+    try {
+      await client.invoke(
+        new Api.channels.InviteToChannel({
+          channel,
+          users: [userEntity],
+        })
+      );
+      upsertAccount({
+        ...account,
+        dailyAddsUsed: account.dailyAddsUsed + 1,
+        lastCheckedAt: new Date().toISOString(),
+      });
+      incrementDailyStat('adds', 1);
+      appendLogEntry(
+        'System',
+        account.phone,
+        `تمت إضافة ${params.lead.displayName} (${peerTarget}) إلى ${params.targetGroup}`,
+        'success'
+      );
+      return { status: 'added', message: 'تمت الإضافة بنجاح' };
+    } catch (err) {
+      const code = (err as { errorMessage?: string; message?: string }).errorMessage || '';
+      if (
+        code.includes('USER_PRIVACY_RESTRICTED') ||
+        code.includes('USER_NOT_MUTUAL_CONTACT') ||
+        code.includes('USER_CHANNELS_TOO_MUCH')
+      ) {
+        upsertLeads([{ ...params.lead, inDmFallbackQueue: true }]);
+        appendLogEntry(
+          'UserPrivacyRestrictedError',
+          account.phone,
+          `خصوصية مقيدة للعضو ${params.lead.displayName} — نُقل تلقائياً إلى طابور DM Fallback`,
+          'info'
+        );
+        return { status: 'privacy_restricted', message: 'نُقل إلى طابور DM Fallback' };
+      }
+      throw err;
+    }
+  });
+}
+
+export async function joinOrLeaveTelegramChat(params: {
+  accountId: string;
+  targetGroup: string;
+  action: 'join' | 'leave';
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    const inviteHash = parseTelegramInviteHash(params.targetGroup);
+    if (params.action === 'join' && inviteHash) {
+      await client.invoke(new Api.messages.ImportChatInvite({ hash: inviteHash }));
+      incrementAccountJoinCount(account.id, 1);
+      appendLogEntry('System', account.phone, `انضمام عبر رابط دعوة خاص إلى ${params.targetGroup}`, 'success');
+      return { ok: true };
+    }
+
+    const entity = await client.getEntity(params.targetGroup.trim());
+    if (params.action === 'join') {
+      await client.invoke(new Api.channels.JoinChannel({ channel: entity }));
+      incrementAccountJoinCount(account.id, 1);
+      appendLogEntry('System', account.phone, `انضمام فعلي إلى ${params.targetGroup}`, 'success');
+    } else {
+      await client.invoke(new Api.channels.LeaveChannel({ channel: entity }));
+      appendLogEntry('System', account.phone, `مغادرة فعلية من ${params.targetGroup}`, 'info');
+    }
+    return { ok: true };
+  });
+}
+
+export async function batchJoinOrLeaveTelegramChat(params: {
+  accountIds: string[];
+  targetGroup: string;
+  action: 'join' | 'leave';
+}) {
+  let successCount = 0;
+  const errors: string[] = [];
+  for (const accId of params.accountIds.slice(0, 20)) {
+    try {
+      await joinOrLeaveTelegramChat({ accountId: accId, targetGroup: params.targetGroup, action: params.action });
+      successCount += 1;
+      await new Promise((r) => setTimeout(r, 900));
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'فشل');
+    }
+  }
+  return { successCount, errors };
+}
+
+export async function cloneTelegramGroup(params: {
+  accountId: string;
+  sourceGroup: string;
+  newTitle: string;
+  historyLimit: number;
+  includeMedia?: boolean;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    const srcEntity = await client.getEntity(params.sourceGroup.trim());
+    let srcAbout = `مجموعة منشأة من ${params.sourceGroup}`;
+    try {
+      const full = await client.invoke(new Api.channels.GetFullChannel({ channel: srcEntity }));
+      if (full.fullChat.about) srcAbout = full.fullChat.about;
+    } catch {
+      // fallback if source is not a channel/supergroup
+    }
+
+    const srcMsgs = await client.getMessages(srcEntity, {
+      limit: Math.min(30, Math.max(1, params.historyLimit)),
+    });
+
+    const created = await client.invoke(
+      new Api.channels.CreateChannel({
+        title: params.newTitle.trim(),
+        about: srcAbout,
+        megagroup: true,
+      })
+    );
+    const createdUpdates = created as unknown as { chats?: Api.TypeChat[] };
+    const newChat = createdUpdates.chats?.[0];
+    if (!newChat) {
+      throw new Error('تم إنشاء الطلب لكن تعذر قراءة معرف المجموعة الجديدة.');
+    }
+
+    let copied = 0;
+    for (const msg of srcMsgs.reverse()) {
+      const hasText = Boolean(msg.message?.trim());
+      if (params.includeMedia && msg.media) {
+        try {
+          const buf = await client.downloadMedia(msg, {});
+          if (buf && Buffer.isBuffer(buf) && buf.length > 0) {
+            await client.sendFile(newChat, { file: buf, caption: msg.message || '' });
+            copied += 1;
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+        } catch {
+          // fallback to text only if media download fails
+        }
+      }
+      if (!hasText) continue;
+      await client.sendMessage(newChat, { message: msg.message });
+      copied += 1;
+      await new Promise((r) => setTimeout(r, 450));
+    }
+
+    appendLogEntry(
+      'System',
+      account.phone,
+      `استنساخ المجموعة "${params.newTitle}" (الوصف + ${copied} منشور) من ${params.sourceGroup}`,
+      'success'
+    );
+    return { title: params.newTitle, copiedMessages: copied, aboutCopied: srcAbout };
+  });
+}
+
+export async function reactAndViewTelegramPost(params: {
+  accountIds: string[];
+  channel: string;
+  msgId: number;
+  emoji?: string;
+}) {
+  let viewedCount = 0;
+  let reactedCount = 0;
+  const errors: string[] = [];
+
+  for (const accId of params.accountIds.slice(0, 15)) {
+    try {
+      await withAccountClient(accId, async (client) => {
+        const entity = await client.getEntity(params.channel.trim());
+        await client.invoke(
+          new Api.messages.GetMessagesViews({
+            peer: entity,
+            id: [params.msgId],
+            increment: true,
+          })
+        );
+        viewedCount += 1;
+        if (params.emoji?.trim()) {
+          await client.invoke(
+            new Api.messages.SendReaction({
+              peer: entity,
+              msgId: params.msgId,
+              reaction: [new Api.ReactionEmoji({ emoticon: params.emoji.trim() })],
+            })
+          );
+          reactedCount += 1;
+        }
+      });
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'خطأ غير متوقع');
+    }
+  }
+
+  appendLogEntry(
+    'System',
+    params.channel,
+    `تنفيذ تعزيز فعلي للمنشور #${params.msgId}: ${viewedCount} مشاهدة و ${reactedCount} تفاعل`,
+    viewedCount > 0 ? 'success' : 'warning'
+  );
+  return { viewedCount, reactedCount, errors };
+}
+
+export async function voteInTelegramPoll(params: {
+  accountIds: string[];
+  channel: string;
+  msgId: number;
+  optionIndex: number;
+}) {
+  let votedCount = 0;
+  const errors: string[] = [];
+
+  for (const accId of params.accountIds.slice(0, 15)) {
+    try {
+      await withAccountClient(accId, async (client) => {
+        const entity = await client.getEntity(params.channel.trim());
+        const msgs = await client.getMessages(entity, { ids: [params.msgId] });
+        const pollMsg = msgs[0];
+        const media = pollMsg?.media;
+        if (!(media instanceof Api.MessageMediaPoll)) {
+          throw new Error('الرسالة المحددة لا تحتوي على استطلاع تصويت (Poll).');
+        }
+        const answer = media.poll.answers[params.optionIndex];
+        if (!answer) {
+          throw new Error(`فهرس الخيار (${params.optionIndex + 1}) غير موجود في الاستطلاع.`);
+        }
+        await client.invoke(
+          new Api.messages.SendVote({
+            peer: entity,
+            msgId: params.msgId,
+            options: [answer.option],
+          })
+        );
+        votedCount += 1;
+      });
+      await new Promise((r) => setTimeout(r, 700));
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'تعذر التصويت');
+    }
+  }
+
+  appendLogEntry(
+    'System',
+    params.channel,
+    `تصويت فعلي على استطلاع #${params.msgId} (الخيار ${params.optionIndex + 1}): ${votedCount} صوت`,
+    votedCount > 0 ? 'success' : 'warning'
+  );
+  return { votedCount, errors };
+}
+
+export async function postNeuroCommentOnChannel(params: {
+  accountId: string;
+  channel: string;
+  msgId?: number;
+  buildComment: (postText: string) => Promise<string>;
+}) {
+  return withAccountClient(params.accountId, async (client, account) => {
+    const entity = await client.getEntity(params.channel.trim());
+    let targetPostId = params.msgId;
+    let postText = '';
+
+    if (!targetPostId) {
+      const latest = await client.getMessages(entity, { limit: 1 });
+      if (!latest[0]) throw new Error('لم يتم العثور على منشورات في القناة المحددة.');
+      targetPostId = latest[0].id;
+      postText = latest[0].message || '';
+    } else {
+      const fetched = await client.getMessages(entity, { ids: [targetPostId] });
+      postText = fetched[0]?.message || '';
+    }
+
+    const discussion = await client.invoke(
+      new Api.messages.GetDiscussionMessage({
+        peer: entity,
+        msgId: targetPostId,
+      })
+    );
+    const discussionMsg = discussion.messages[0];
+    if (!discussionMsg || !discussion.chats[0]) {
+      throw new Error('هذه القناة لا تمتلك مجموعة تعليقات/نقاش مربوطة لهذا المنشور.');
+    }
+
+    const commentText = await params.buildComment(postText);
+    await client.sendMessage(discussion.chats[0], {
+      message: commentText,
+      replyTo: discussionMsg.id,
+    });
+    incrementDailyStat('dms', 1);
+    appendLogEntry(
+      'System',
+      account.phone,
+      `تعليق عصبي (Neurocomment) على منشور #${targetPostId} في ${params.channel}`,
+      'success'
+    );
+    return { postId: targetPostId, commentText };
+  });
+}
+
+// ==========================================
+// Phase 2: Silent Check, Bulk 2FA, Reset Sessions, & Contacts
+// ==========================================
+export async function runSilentAccountCheck(accountId: string) {
+  const account = getAccountById(accountId, true);
+  if (!account) throw new Error('الحساب غير موجود.');
+  if (!account.sessionString || !account.apiKeyId) {
+    upsertAccount({
+      ...account,
+      silentCheckStatus: 'no_session',
+      lastCheckedAt: new Date().toISOString(),
+    });
+    return { accountId, status: 'no_session' as const };
+  }
+  const apiKey = getApiKeyById(account.apiKeyId);
+  if (!apiKey) {
+    upsertAccount({
+      ...account,
+      silentCheckStatus: 'no_api_key',
+      lastCheckedAt: new Date().toISOString(),
+    });
+    return { accountId, status: 'no_api_key' as const };
+  }
+
+  const client = createClient(
+    account.sessionString,
+    Number(apiKey.apiId),
+    apiKey.apiHash,
+    account.fingerprint,
+    account.proxyId
+  );
+
+  try {
+    await client.connect();
+    const me = (await client.getMe()) as Api.User;
+    const isRestricted = Boolean(me.restricted);
+    const nextState = isRestricted ? ('Quarantined' as const) : ('Active' as const);
+    upsertAccount({
+      ...account,
+      displayName: [me.firstName, me.lastName].filter(Boolean).join(' ') || account.displayName,
+      username: me.username ? `@${me.username}` : account.username,
+      state: nextState,
+      silentCheckStatus: isRestricted ? 'restricted' : 'ok',
+      folderId: isRestricted ? 3 : account.folderId ?? 1,
+      lastCheckedAt: new Date().toISOString(),
+    });
+    return { accountId, status: isRestricted ? ('restricted' as const) : ('ok' as const) };
+  } catch (err) {
+    const code = ((err as { errorMessage?: string; message?: string })?.errorMessage ||
+      (err instanceof Error ? err.message : 'UNKNOWN')).toUpperCase();
+    if (code.includes('PHONE_NUMBER_BANNED') || code.includes('USER_DEACTIVATED_BAN')) {
+      upsertAccount({
+        ...account,
+        state: 'Banned',
+        silentCheckStatus: 'banned',
+        folderId: 4,
+        trustScore: 0,
+        lastCheckedAt: new Date().toISOString(),
+      });
+      return { accountId, status: 'banned' as const };
+    }
+    if (code.includes('AUTH_KEY_UNREGISTERED') || code.includes('SESSION_REVOKED') || code.includes('USER_DEACTIVATED')) {
+      upsertAccount({
+        ...account,
+        state: 'Session Revoked',
+        silentCheckStatus: 'revoked',
+        folderId: 5,
+        lastCheckedAt: new Date().toISOString(),
+      });
+      return { accountId, status: 'revoked' as const };
+    }
+    upsertAccount({
+      ...account,
+      silentCheckStatus: 'network_error',
+      lastCheckedAt: new Date().toISOString(),
+    });
+    return { accountId, status: 'network_error' as const, error: code };
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
+}
+
+export async function bulkSetAccount2fa(params: {
+  accountIds: string[];
+  newPassword: string;
+  currentPassword?: string;
+  hint?: string;
+}) {
+  let updatedCount = 0;
+  const errors: string[] = [];
+
+  for (const accId of params.accountIds.slice(0, 20)) {
+    try {
+      await withAccountClient(accId, async (client, account) => {
+        const pwdInfo = await client.invoke(new Api.account.GetPassword());
+        const currentCheck =
+          pwdInfo.hasPassword && params.currentPassword
+            ? await computeCheck(pwdInfo, params.currentPassword)
+            : new Api.InputCheckPasswordEmpty();
+
+        const algo = pwdInfo.newAlgo;
+        if (!(algo instanceof Api.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow)) {
+          throw new Error('خوارزمية تشفير كلمة المرور غير مدعومة لهذا الحساب.');
+        }
+
+        const newHash = await computeDigest(algo, params.newPassword);
+        await client.invoke(
+          new Api.account.UpdatePasswordSettings({
+            password: currentCheck,
+            newSettings: new Api.account.PasswordInputSettings({
+              newAlgo: algo,
+              newPasswordHash: newHash,
+              hint: params.hint || '',
+            }),
+          })
+        );
+
+        const nextTrust = calculateTrustScore({
+          sessionAgeDays: account.sessionAgeDays,
+          has2FA: true,
+          hasAvatar: account.hasAvatar,
+          hasBio: account.hasBio,
+          warmingHours: account.warmingHours,
+          state: account.state,
+        });
+        upsertAccount({
+          ...account,
+          has2FA: true,
+          trustScore: nextTrust,
+          lastCheckedAt: new Date().toISOString(),
+        });
+        appendLogEntry('System', account.phone, 'تم تفعيل/تحديث كلمة مرور التحقق بخطوتين (2FA)', 'success');
+        updatedCount += 1;
+      });
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'فشل تعيين 2FA');
+    }
+  }
+
+  return { updatedCount, errors };
+}
+
+export async function bulkResetOtherSessions(accountIds: string[]) {
+  let resetCount = 0;
+  const errors: string[] = [];
+
+  for (const accId of accountIds.slice(0, 20)) {
+    try {
+      await withAccountClient(accId, async (client, account) => {
+        await client.invoke(new Api.auth.ResetAuthorizations());
+        appendLogEntry('System', account.phone, 'تم تسجيل الخروج من كافة الأجهزة والجلسات الأخرى', 'success');
+        resetCount += 1;
+      });
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'فشل إنهاء الجلسات الأخرى');
+    }
+  }
+
+  return { resetCount, errors };
+}
+
+export async function syncAccountContacts(accountId: string) {
+  return withAccountClient(accountId, async (client, account) => {
+    const res = await client.invoke(new Api.contacts.GetContacts({ hash: 0 as unknown as Api.long }));
+    const importedList: Array<{ phone: string; firstName: string; lastName: string; isMutual: boolean }> = [];
+    if (res instanceof Api.contacts.Contacts) {
+      for (const u of res.users) {
+        if (u instanceof Api.User && u.phone) {
+          importedList.push({
+            phone: u.phone.startsWith('+') ? u.phone : `+${u.phone}`,
+            firstName: u.firstName || '',
+            lastName: u.lastName || '',
+            isMutual: Boolean(u.mutualContact),
+          });
+        }
+      }
+    }
+    const savedCount = upsertAccountContacts(account.id, importedList);
+    appendLogEntry('System', account.phone, `مزامنة ${savedCount} جهة اتصال من الحساب`, 'info');
+    return { savedCount, contacts: listAccountContacts(account.id) };
+  });
+}
+
+export async function importContactsToAccount(
+  accountId: string,
+  entries: Array<{ phone: string; firstName: string; lastName: string }>
+) {
+  return withAccountClient(accountId, async (client, account) => {
+    const slice = entries.slice(0, 50);
+    const inputContacts = slice.map(
+      (entry, idx) =>
+        new Api.InputPhoneContact({
+          clientId: (idx + 1) as unknown as Api.long,
+          phone: entry.phone,
+          firstName: entry.firstName || 'Contact',
+          lastName: entry.lastName || '',
+        })
+    );
+    const result = await client.invoke(new Api.contacts.ImportContacts({ contacts: inputContacts }));
+    const mutualPhones = new Set<string>();
+    for (const u of result.users) {
+      if (u instanceof Api.User && u.phone && u.mutualContact) {
+        mutualPhones.add(u.phone.startsWith('+') ? u.phone : `+${u.phone}`);
+      }
+    }
+    upsertAccountContacts(
+      account.id,
+      slice.map((e) => ({
+        phone: e.phone,
+        firstName: e.firstName,
+        lastName: e.lastName,
+        isMutual: mutualPhones.has(e.phone),
+      }))
+    );
+    appendLogEntry('System', account.phone, `استيراد ${slice.length} جهة اتصال إلى دفتر الحساب`, 'success');
+    return {
+      importedCount: result.imported.length,
+      totalSubmitted: slice.length,
+      contacts: listAccountContacts(account.id),
+    };
+  });
+}
+
+// ==========================================
+// Phase 3: Gradual Warming Plan Execution, Mesh Round & Multi-Target Batch Joiner
+// ==========================================
+export async function executeWarmingPlanStep(accountId: string, forceRun = false) {
+  const plan = getWarmingPlanByAccount(accountId);
+  if (!plan) {
+    throw new Error('لا توجد خطة تسخين مفعّلة لهذا الحساب.');
+  }
+  if (plan.isCompleted) {
+    throw new Error('اكتملت خطة التسخين المتدرجة لهذا الحساب بالفعل.');
+  }
+  if (!forceRun && !isWarmingPlanDueForDay(plan.lastExecutedAt)) {
+    throw new Error('تم تنفيذ خطوة اليوم مسبقاً خلال آخر 23 ساعة.');
+  }
+
+  const account = getAccountById(accountId, false);
+  if (!account) {
+    throw new Error('الحساب غير موجود.');
+  }
+
+  const daySpec = getWarmingDaySpec(plan);
+  const autoCfg = getAutoWarmerConfig();
+  const safeChannels =
+    Array.isArray(autoCfg.channels) && autoCfg.channels.length > 0
+      ? autoCfg.channels
+      : ['@telegram', '@durov'];
+
+  let executedLiveMtproto = false;
+  let readPosts = 0;
+  let reactedCount = 0;
+  let meshExecuted = 0;
+
+  if (account.hasConnectedSession) {
+    const channelSubset = safeChannels.slice(0, Math.min(safeChannels.length, Math.max(1, daySpec.channelReads)));
+    const warmRes = await runRealWarmChannelAction({
+      accountId: account.id,
+      channels: channelSubset,
+      reactEmoji: daySpec.reactions > 0 ? autoCfg.reactEmoji || '👍' : undefined,
+    });
+    executedLiveMtproto = true;
+    readPosts = warmRes.readPosts;
+    reactedCount = warmRes.reactedCount;
+
+    if (daySpec.meshChats > 0) {
+      const peer = listAccounts(false).find(
+        (a) => a.id !== account.id && a.hasConnectedSession && (a.state === 'Active' || a.state === 'Warming')
+      );
+      if (peer) {
+        try {
+          await runRealMeshChat({
+            fromAccountId: account.id,
+            toAccountId: peer.id,
+            message: 'السلام عليكم، كيف حالك اليوم؟',
+            twoWayReplyText: 'وعليكم السلام، كل شيء ممتاز!',
+          });
+          meshExecuted = 1;
+        } catch {
+          // non-fatal if mesh chat peer unavailable
+        }
+      }
+    }
+  } else {
+    const nextHours = account.warmingHours + 1;
+    const nextTrust = calculateTrustScore({
+      sessionAgeDays: account.sessionAgeDays,
+      has2FA: account.has2FA,
+      hasAvatar: account.hasAvatar,
+      hasBio: account.hasBio,
+      warmingHours: nextHours,
+      state: account.state,
+    });
+    upsertAccount({
+      ...account,
+      warmingHours: nextHours,
+      trustScore: nextTrust,
+      state: nextTrust >= 65 && account.state === 'Warming' ? 'Active' : account.state,
+      lastCheckedAt: new Date().toISOString(),
+    });
+  }
+
+  const finished = plan.currentDay >= plan.totalDays;
+  const nextDay = finished ? plan.totalDays : plan.currentDay + 1;
+  const updatedPlan = upsertWarmingPlan(accountId, plan.planType, {
+    currentDay: nextDay,
+    lastExecutedAt: new Date().toISOString(),
+    isCompleted: finished,
+  });
+
+  if (finished) {
+    const latestAcc = getAccountById(accountId, false);
+    if (latestAcc && latestAcc.state === 'Warming' && latestAcc.trustScore >= 65) {
+      upsertAccount({ ...latestAcc, state: 'Active', lastCheckedAt: new Date().toISOString() });
+    }
+  }
+
+  appendLogEntry(
+    'System',
+    account.phone,
+    `خطة التسخين (${plan.planType}) — يوم ${plan.currentDay}/${plan.totalDays}${
+      executedLiveMtproto ? `: قراءة ${readPosts}، تفاعل ${reactedCount}، ربط بيني ${meshExecuted}` : ' (تحديث سجل)'
+    }`,
+    'success'
+  );
+
+  return {
+    plan: updatedPlan,
+    executedDay: plan.currentDay,
+    executedLiveMtproto,
+    readPosts,
+    reactedCount,
+    meshExecuted,
+  };
+}
+
+export async function runBatchMeshRound(params: {
+  accountIds: string[];
+  rounds?: number;
+  openingMessage?: string;
+  replyMessage?: string;
+}) {
+  const uniqueIds = Array.from(new Set(params.accountIds.map(String))).slice(0, 20);
+  const connected = listAccounts(false).filter((a) => uniqueIds.includes(a.id) && a.hasConnectedSession);
+  if (connected.length < 2) {
+    throw new Error('يجب تحديد حسابين متصلين على الأقل لتشغيل جولة الربط البيني.');
+  }
+
+  const totalRounds = Math.min(3, Math.max(1, Number(params.rounds) || 1));
+  const opening = params.openingMessage?.trim() || 'السلام عليكم، كيف الأمور اليوم؟';
+  const reply = params.replyMessage?.trim() || 'وعليكم السلام، كل شيء ممتاز ولله الحمد!';
+
+  let executedPairs = 0;
+  const errors: string[] = [];
+
+  for (let r = 0; r < totalRounds; r++) {
+    for (let i = 0; i < connected.length; i++) {
+      const fromAcc = connected[i];
+      const toAcc = connected[(i + 1 + r) % connected.length];
+      if (!toAcc || fromAcc.id === toAcc.id) continue;
+      try {
+        await runRealMeshChat({
+          fromAccountId: fromAcc.id,
+          toAccountId: toAcc.id,
+          message: opening,
+          twoWayReplyText: reply,
+        });
+        executedPairs += 1;
+        await new Promise((resolve) => setTimeout(resolve, 750));
+      } catch (err) {
+        errors.push(`${fromAcc.phone} -> ${toAcc.phone}: ${err instanceof Error ? err.message : 'فشل'}`);
+      }
+    }
+  }
+
+  return { executedPairs, errors };
+}
+
+export async function runBatchMultiTargetJoinLeave(params: {
+  accountIds: string[];
+  targets: string[];
+  action: 'join' | 'leave';
+  delayMs?: number;
+}) {
+  const cleanIds = Array.from(new Set(params.accountIds.map(String))).slice(0, 20);
+  const cleanTargets = params.targets.slice(0, 25);
+  const staggerMs = Math.min(10000, Math.max(400, Number(params.delayMs) || 900));
+
+  const results: BatchJoinTargetResult[] = [];
+  let successCount = 0;
+  let failCount = 0;
+
+  for (const target of cleanTargets) {
+    for (const accId of cleanIds) {
+      const acc = getAccountById(accId, false);
+      const accPhone = acc?.phone || accId;
+      try {
+        await joinOrLeaveTelegramChat({ accountId: accId, targetGroup: target, action: params.action });
+        results.push({ target, accountId: accId, accountPhone: accPhone, ok: true });
+        successCount += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'فشل التنفيذ';
+        results.push({ target, accountId: accId, accountPhone: accPhone, ok: false, error: msg });
+        failCount += 1;
+      }
+      await new Promise((resolve) => setTimeout(resolve, staggerMs));
+    }
+  }
+
+  return { successCount, failCount, results };
+}

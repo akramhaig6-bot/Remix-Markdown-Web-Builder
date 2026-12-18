@@ -1,0 +1,8 @@
+{
+  "name": "Remix Markdown Web Builder",
+  "description": "Create responsive mobile-friendly web pages from markdown research documents instantly.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
